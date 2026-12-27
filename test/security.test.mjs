@@ -33,7 +33,7 @@ const { listDirectory } = await lib('tools/list-directory')
 const { searchFiles } = await lib('tools/search-files')
 const { assertShellAllowed } = await lib('policy')
 const { isToolAllowed, guardArgs, resolveGithubTools } = await lib('github-tools')
-const { buildUserPrompt, tokenBudget } = await lib('agent-loop')
+const { buildUserPrompt, formatUsage, tokenBudget } = await lib('agent-loop')
 const { isOwnMarkerComment, neutralizeImages } = await lib('output')
 const { redactSecrets } = await lib('redact')
 
@@ -154,6 +154,13 @@ test('token budget stops the loop', () => {
   const steps = [{ usage: { totalTokens: 60 } }, { usage: { totalTokens: 50 } }]
   assert.equal(tokenBudget(100)({ steps }), true)
   assert.equal(tokenBudget(200)({ steps }), false)
+})
+
+test('token usage is logged, even when the provider leaves it out', () => {
+  assert.equal(formatUsage({ inputTokens: 12345, outputTokens: 0, totalTokens: 12345 }),
+    'Tokens: 12,345 input, 0 output, 12,345 total')
+  assert.equal(formatUsage({}),
+    'Tokens: not reported input, not reported output, not reported total')
 })
 
 test('only our own marker comment is reused', () => {

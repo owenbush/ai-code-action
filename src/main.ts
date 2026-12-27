@@ -5,7 +5,7 @@ import { redactSecrets } from './redact.js'
 import { resolveModel } from './resolve-model.js'
 import { resolveTools } from './resolve-tools.js'
 import { createSandbox, type Sandbox } from './sandbox.js'
-import { runAgentLoop } from './agent-loop.js'
+import { formatUsage, runAgentLoop } from './agent-loop.js'
 import { writeOutput } from './output.js'
 
 function getBooleanInputSafe(name: string): boolean {
@@ -124,6 +124,7 @@ async function run(): Promise<void> {
   core.info(
     `Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`,
   )
+  core.info(formatUsage(result.usage))
 
   const secrets = [apiKey, githubToken]
   await writeOutput({

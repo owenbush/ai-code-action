@@ -1,4 +1,4 @@
-import { type LanguageModel } from 'ai';
+import { type LanguageModel, type LanguageModelUsage } from 'ai';
 export interface AgentLoopOptions {
     model: LanguageModel;
     tools: Record<string, any>;
@@ -14,6 +14,7 @@ export interface AgentLoopResult {
     json?: string;
     steps: number;
     toolCalls: any[];
+    usage: LanguageModelUsage;
 }
 /**
  * Append PR content to the task as clearly marked data. The random tag stops
@@ -28,4 +29,6 @@ export declare function tokenBudget(max: number): ({ steps }: {
         };
     }[];
 }) => boolean;
+/** One log line with the tokens used across all steps. */
+export declare function formatUsage(usage: Pick<LanguageModelUsage, 'inputTokens' | 'outputTokens' | 'totalTokens'>): string;
 export declare function runAgentLoop(options: AgentLoopOptions): Promise<AgentLoopResult>;

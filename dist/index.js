@@ -108086,6 +108086,11 @@ function describePR(prContext) {
 function tokenBudget(max) {
     return ({ steps }) => steps.reduce((sum, s) => sum + (s.usage.totalTokens ?? 0), 0) >= max;
 }
+/** One log line with the tokens used across all steps. */
+function formatUsage(usage) {
+    const show = (n) => n?.toLocaleString('en-US') ?? 'not reported';
+    return `Tokens: ${show(usage.inputTokens)} input, ${show(usage.outputTokens)} output, ${show(usage.totalTokens)} total`;
+}
 function parseSchema(raw) {
     try {
         return JSON.parse(raw);
@@ -108117,6 +108122,7 @@ async function runAgentLoop(options) {
             json: JSON.stringify(result.output),
             steps: result.steps.length,
             toolCalls: result.steps.flatMap((s) => s.toolCalls),
+            usage: result.usage,
         };
     }
     const result = await generateText({
@@ -108130,6 +108136,7 @@ async function runAgentLoop(options) {
         text: result.text,
         steps: result.steps.length,
         toolCalls: result.steps.flatMap((s) => s.toolCalls),
+        usage: result.usage,
     };
 }
 
@@ -108314,6 +108321,7 @@ async function run() {
         githubToken,
     }).finally(() => sandbox?.close().catch(warnCleanup));
     info(`Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`);
+    info(formatUsage(result.usage));
     const secrets = [apiKey, githubToken];
     await writeOutput({
         text: redactSecrets(result.text, secrets),

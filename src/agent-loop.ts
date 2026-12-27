@@ -5,6 +5,7 @@ import {
   jsonSchema,
   Output,
   type LanguageModel,
+  type LanguageModelUsage,
 } from 'ai'
 import * as core from '@actions/core'
 import * as github from '@actions/github'
@@ -25,6 +26,7 @@ export interface AgentLoopResult {
   json?: string
   steps: number
   toolCalls: any[]
+  usage: LanguageModelUsage
 }
 
 async function fetchPRContext(githubToken: string): Promise<string | null> {
@@ -132,6 +134,14 @@ export function tokenBudget(max: number) {
     steps.reduce((sum, s) => sum + (s.usage.totalTokens ?? 0), 0) >= max
 }
 
+/** One log line with the tokens used across all steps. */
+export function formatUsage(
+  usage: Pick<LanguageModelUsage, 'inputTokens' | 'outputTokens' | 'totalTokens'>,
+): string {
+  const show = (n: number | undefined) => n?.toLocaleString('en-US') ?? 'not reported'
+  return `Tokens: ${show(usage.inputTokens)} input, ${show(usage.outputTokens)} output, ${show(usage.totalTokens)} total`
+}
+
 function parseSchema(raw: string): object {
   try {
     return JSON.parse(raw)
@@ -169,6 +179,7 @@ export async function runAgentLoop(
       json: JSON.stringify(result.output),
       steps: result.steps.length,
       toolCalls: result.steps.flatMap((s) => s.toolCalls),
+      usage: result.usage,
     }
   }
 
@@ -184,5 +195,6 @@ export async function runAgentLoop(
     text: result.text,
     steps: result.steps.length,
     toolCalls: result.steps.flatMap((s) => s.toolCalls),
+    usage: result.usage,
   }
 }

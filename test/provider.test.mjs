@@ -37,13 +37,15 @@ test('openai-compatible uses Chat Completions and handles tool calls', async () 
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
-    const { text } = await generateText({
+    const { text, usage } = await generateText({
       model: resolveModel('openai-compatible', '@cf/test/model', 'key', `http://127.0.0.1:${server.address().port}/v1`),
       prompt: 'p',
       stopWhen: isStepCount(3),
       tools: { lookup: tool({ inputSchema: z.object({ q: z.string() }), execute: ({ q }) => `found ${q}` }) },
     })
     assert.equal(text, 'done')
+    // Two requests of 1 input + 1 output token each
+    assert.deepEqual([usage.inputTokens, usage.outputTokens, usage.totalTokens], [2, 2, 4])
   } finally {
     server.close()
   }

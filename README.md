@@ -197,7 +197,7 @@ The API key and GitHub token are removed from outputs and comments, and images a
 
 ### Cost
 
-`max-steps` and `max-total-tokens` limit each run. The token limit is checked between steps, so the last step can go over it. Set a spending limit with your provider too.
+`max-steps` and `max-total-tokens` limit each run. The token limit is checked between steps, so the last step can go over it. It relies on the token counts your provider reports. Each completed run logs its totals. Set a spending limit with your provider too.
 
 ## Structured output
 
