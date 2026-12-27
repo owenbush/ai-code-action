@@ -6,6 +6,8 @@ import { workspace } from './workspace.js'
 
 const execFileAsync = promisify(execFile)
 
+const MAX_LINE_LENGTH = 500
+
 export const searchFiles = tool({
   description:
     'Search for a pattern across files in the repository using grep. Returns matching lines with file paths and line numbers.',
@@ -25,7 +27,11 @@ export const searchFiles = tool({
   }),
   execute: async ({ pattern, glob, maxResults }) => {
     const args = [
-      '-rn',
+      // -r (unlike -R) does not follow symlinks; -I skips binary files
+      '-rnI',
+      // Skip pipes and devices, which could block forever
+      '-D',
+      'skip',
       '--exclude-dir=.git',
       '--exclude-dir=node_modules',
     ]
@@ -34,6 +40,8 @@ export const searchFiles = tool({
       args.push(`--include=${glob}`)
     }
 
+    // After --include, because the last matching rule wins
+    args.push('--exclude=.git', '--exclude=gha-creds-*.json')
     args.push('--', pattern, '.')
 
     try {
@@ -42,7 +50,11 @@ export const searchFiles = tool({
         maxBuffer: 1024 * 1024,
         timeout: 30_000,
       })
-      const truncated = stdout.split('\n').slice(0, maxResults).join('\n')
+      const truncated = stdout
+        .split('\n')
+        .slice(0, maxResults)
+        .map((line) => line.slice(0, MAX_LINE_LENGTH))
+        .join('\n')
       return truncated || 'No matches found.'
     } catch (err: any) {
       if (err.code === 1) return 'No matches found.'

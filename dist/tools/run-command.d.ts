@@ -1,3 +1,4 @@
+export declare function commandEnv(source?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 export declare const runCommand: ({
     title?: string;
     providerOptions?: import("@ai-sdk/provider-utils").ProviderOptions;

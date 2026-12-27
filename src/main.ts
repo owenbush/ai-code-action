@@ -1,5 +1,7 @@
 import * as core from '@actions/core'
 import * as github from '@actions/github'
+import { assertEventAllowed, assertShellAllowed, isTrustedEvent } from './policy.js'
+import { redactSecrets } from './redact.js'
 import { resolveModel } from './resolve-model.js'
 import { resolveTools } from './resolve-tools.js'
 import { runAgentLoop } from './agent-loop.js'
@@ -17,10 +19,23 @@ function getBooleanInputSafe(name: string): boolean {
 
 const MAX_STEPS_CEILING = 100
 
+function getPositiveInt(name: string, fallback: string): number {
+  const raw = core.getInput(name) || fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid ${name}: "${raw}"`)
+  }
+  return value
+}
+
 async function run(): Promise<void> {
+  const { eventName } = github.context
+  assertEventAllowed(eventName)
+
   const prompt = core.getInput('prompt', { required: true })
   const provider = core.getInput('provider') || 'anthropic'
   const apiKey = core.getInput('api-key', { required: true })
+  core.setSecret(apiKey)
   const modelId = core.getInput('model') || undefined
   const system = core.getInput('system') || undefined
   const preset = core.getInput('preset') || 'code-review'
@@ -28,10 +43,8 @@ async function run(): Promise<void> {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  const maxStepsRaw = parseInt(core.getInput('max-steps') || '15', 10)
-  if (isNaN(maxStepsRaw) || maxStepsRaw < 1) {
-    throw new Error(`Invalid max-steps: "${core.getInput('max-steps')}"`)
-  }
+  const maxStepsRaw = getPositiveInt('max-steps', '15')
+  const maxTotalTokens = getPositiveInt('max-total-tokens', '500000')
   const maxSteps = Math.min(maxStepsRaw, MAX_STEPS_CEILING)
   if (maxStepsRaw > MAX_STEPS_CEILING) {
     core.warning(
@@ -42,7 +55,9 @@ async function run(): Promise<void> {
   const schema = core.getInput('schema') || undefined
   const githubToken = core.getInput('github-token')
   const allowGithubWrites = getBooleanInputSafe('allow-github-writes')
-  const allowShellOnPr = getBooleanInputSafe('allow-shell-on-pr')
+  const allowShellOnUntrusted = getBooleanInputSafe(
+    'allow-shell-on-untrusted-events',
+  )
 
   const isPREvent = !!github.context.payload.pull_request
 
@@ -52,12 +67,8 @@ async function run(): Promise<void> {
     )
   }
 
-  if (toolFlags.includes('shell') && isPREvent && !allowShellOnPr) {
-    throw new Error(
-      'Shell tool is disabled on pull_request events by default because PR content ' +
-        '(title, body, diff) is attacker-controlled on public repos and is injected into ' +
-        'the system prompt. Set allow-shell-on-pr: true to override if you understand the risk.',
-    )
+  if (toolFlags.includes('shell')) {
+    assertShellAllowed(eventName, allowShellOnUntrusted)
   }
 
   core.info(`Provider: ${provider}`)
@@ -69,7 +80,12 @@ async function run(): Promise<void> {
   if (schema) core.info('Structured output: enabled')
 
   const model = resolveModel(provider, modelId, apiKey)
-  const tools = resolveTools(githubToken, preset, toolFlags, allowGithubWrites)
+  const tools = resolveTools(preset, toolFlags, {
+    ...github.context.repo,
+    token: githubToken,
+    allowWrites: allowGithubWrites,
+    trustedEvent: isTrustedEvent(eventName),
+  })
 
   const result = await runAgentLoop({
     model,
@@ -77,6 +93,7 @@ async function run(): Promise<void> {
     system,
     prompt,
     maxSteps,
+    maxTotalTokens,
     schema,
     githubToken,
   })
@@ -85,9 +102,10 @@ async function run(): Promise<void> {
     `Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`,
   )
 
+  const secrets = [apiKey, githubToken]
   await writeOutput({
-    text: result.text,
-    json: result.json,
+    text: redactSecrets(result.text, secrets),
+    json: result.json && redactSecrets(result.json, secrets),
     comment,
     githubToken,
   })

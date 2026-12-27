@@ -8,6 +8,29 @@ const execFileAsync = promisify(execFile)
 
 const TIMEOUT_MS = 60_000
 
+/**
+ * Only these variables reach the command. The action's own environment holds
+ * the API key and GitHub token (INPUT_*). This stops accidental leaks; it is
+ * not a sandbox, since a command runs as the same user as the action.
+ */
+const ENV_ALLOWLIST = [
+  'PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'CI',
+  'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_TEMP', 'RUNNER_TOOL_CACHE',
+  'GITHUB_ACTIONS', 'GITHUB_WORKSPACE', 'GITHUB_REPOSITORY', 'GITHUB_SHA',
+  'GITHUB_REF', 'JAVA_HOME', 'GOROOT', 'GOPATH',
+]
+
+export function commandEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    ENV_ALLOWLIST.filter((k) => source[k] !== undefined).map((k) => [
+      k,
+      source[k],
+    ]),
+  )
+}
+
 export const runCommand = tool({
   description:
     'Execute a shell command in the repository workspace. Use for running tests, linters, build scripts, etc. Commands time out after 60 seconds. WARNING: This tool has full shell access — do not use with untrusted prompts.',
@@ -21,6 +44,7 @@ export const runCommand = tool({
         ['-c', command],
         {
           cwd: workspace,
+          env: commandEnv(),
           timeout: TIMEOUT_MS,
           maxBuffer: 1024 * 1024,
         },

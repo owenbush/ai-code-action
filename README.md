@@ -1,5 +1,8 @@
 # ai-code-action
 
+> [!WARNING]
+> **Not ready for production use.** This project is pre-release and still being hardened. The `@v1` tag used in the examples has not been published yet.
+
 A multi-provider GitHub Action that gives any LLM agentic tool use over your repository. Read files, explore code, analyze PRs, and post comments — with Anthropic, OpenAI, Google, Mistral, or 40+ providers via Vercel AI Gateway.
 
 ## Why this exists
@@ -102,9 +105,11 @@ Presets control which GitHub API tools the LLM can use. Powered by [@github-tool
 | `issue-triage` | Issues, labels, search | Labeling and prioritizing issues |
 | `repo-explorer` | All read-only tools | Exploring and understanding repos |
 | `ci-ops` | Workflows, runs, jobs | CI/CD monitoring and management |
-| `maintainer` | All 42 tools | Full repository management |
+| `maintainer` | All supported tools | Full repository management |
 
-By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them.
+By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them, subject to the [limits below](#github-write-tools).
+
+Every GitHub tool is limited to the repository the workflow runs in. Tools that reach beyond it (gists, forking, creating or searching repositories) are not available, even with a broader token.
 
 ## Local tools
 
@@ -128,25 +133,37 @@ Combine them: `tools: local-files,shell`
 
 ## Security
 
+Pull requests, issues, and comments can contain text written to manipulate the model (prompt injection). No prompt wording reliably prevents that, so this action limits what a manipulated model can do.
+
+### Events
+
+| Event | Shell | GitHub writes (with `allow-github-writes: true`) |
+|-------|-------|--------------------------------------------------|
+| `workflow_dispatch`, `schedule`, `push` | Allowed | All supported writes |
+| `pull_request_target` | Action refuses to run | Action refuses to run |
+| Everything else | Needs `allow-shell-on-untrusted-events: true` | Comments, labels, issues, and non-approving reviews only |
+
+Be equally careful with other triggers that have access to secrets, such as `issue_comment` and `workflow_run`. Don't check out a stranger's PR branch in those workflows.
+
+### Prompt input
+
+PR content is passed to the model as marked, untrusted data, separate from your `prompt`. Don't paste untrusted values such as `${{ github.event.comment.body }}` into `prompt` or `system`: the model would treat them as your instructions.
+
+### Local file tools
+
+File tools can't leave the workspace, including through symlinks, and can't read `.git` or Google Cloud credential files. They can read everything else in the workspace, so don't write secrets to files there. Use `persist-credentials: false` with `actions/checkout` so the GitHub token isn't kept on disk.
+
 ### Shell tool
 
-The `run_command` tool gives the LLM full `bash -c` access in the workspace. Commands run with a 60-second timeout and truncated output, but there is no network restriction or command allowlist.
+`run_command` gives the model full `bash -c` access with no network restriction or command allowlist. Commands don't inherit the action's secrets, but **this is not a sandbox**: a command runs as the same user as the action and could still find the API key or token on the runner. Only enable it when you trust everything the model will read.
 
-**On `pull_request` events, shell is disabled by default** because PR content (title, body, diff) is auto-injected into the system prompt and is attacker-controlled on public repos. A malicious PR could instruct the model to run arbitrary commands. Set `allow-shell-on-pr: true` only if you understand this risk and have mitigations in place (e.g. private repo, restricted runner, no secrets in the environment).
+### Published output
 
-For non-PR events (e.g. `workflow_dispatch`, `schedule`), shell is allowed but you should still avoid passing untrusted input as the `prompt`.
+The API key and GitHub token are removed from outputs and comments, and images are turned into links. This is a backstop: a model could still encode a secret in another form. Give the token the fewest permissions you can.
 
-### GitHub write tools
+### Cost
 
-By default, GitHub write tools are excluded entirely — the model never sees them. Set `allow-github-writes: true` to let the model create comments, issues, labels, etc. via the GitHub API. On public repos with PR triggers, this opens the same prompt injection vector — a malicious diff could instruct the model to post spam or close issues.
-
-### Secrets
-
-The runner environment may contain secrets (`ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, etc.). With `shell` enabled, a command like `env` could surface these as tool output, which flows into the model response and could be posted as a PR comment. GitHub's log masking does not cover PR comment bodies. Use scoped tokens with minimal permissions and avoid `shell` on public repos.
-
-### `pull_request_target`
-
-**Never use this action with `pull_request_target`** and secrets from the base repo. That trigger runs on the base branch with base-branch secrets but receives the PR head's content — combining it with this action gives an attacker code execution and secret access.
+`max-steps` and `max-total-tokens` limit each run. The token limit is checked between steps, so the last step can go over it. Set a spending limit with your provider too.
 
 ## Structured output
 
@@ -177,8 +194,12 @@ Pass a JSON Schema to get structured output:
         }
       }
   id: analysis
-- run: echo "${{ steps.analysis.outputs.json }}"
+- run: echo "$ANALYSIS"
+  env:
+    ANALYSIS: ${{ steps.analysis.outputs.json }}
 ```
+
+**Always pass outputs through `env`, as above.** Model output is untrusted, and putting `${{ steps.analysis.outputs.json }}` directly in `run` would let it execute commands.
 
 ## Examples
 
@@ -199,6 +220,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: owenbush/ai-code-action@v1
         with:
           provider: anthropic
@@ -251,6 +274,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: owenbush/ai-code-action@v1
         with:
           provider: anthropic
@@ -274,10 +299,11 @@ jobs:
 | `tools` | | — | `local-files`, `shell` (comma-separated) |
 | `max-steps` | | `15` | Maximum agentic loop iterations (1-100) |
 | `comment` | | `true` | Post result as PR comment |
+| `max-total-tokens` | | `500000` | Stop the loop after this many tokens |
 | `schema` | | — | JSON Schema for structured output |
 | `github-token` | | `${{ github.token }}` | GitHub token |
 | `allow-github-writes` | | `false` | Allow model-initiated GitHub API writes |
-| `allow-shell-on-pr` | | `false` | Allow shell tool on pull_request events |
+| `allow-shell-on-untrusted-events` | | `false` | Allow shell on events strangers can influence |
 
 ## Outputs
 

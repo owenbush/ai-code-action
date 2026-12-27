@@ -24,6 +24,9 @@ inputs:
   max-steps:
     description: 'Maximum agentic loop iterations (1-100)'
     default: '15'
+  max-total-tokens:
+    description: 'Stop the agentic loop once this many tokens have been used'
+    default: '500000'
   comment:
     description: 'Post result as PR comment'
     default: 'true'
@@ -33,10 +36,10 @@ inputs:
     description: 'GitHub token for API tools and PR comments'
     default: ${{ github.token }}
   allow-github-writes:
-    description: 'Allow the model to call GitHub write tools (create comments, issues, etc.). Default false — the model can only read.'
+    description: 'Allow the model to call GitHub write tools (comments, labels, reviews). Writes that change code or run workflows also need a workflow_dispatch, schedule or push event.'
     default: 'false'
-  allow-shell-on-pr:
-    description: 'Allow the shell tool on pull_request events. Disabled by default because PR content is attacker-controlled on public repos.'
+  allow-shell-on-untrusted-events:
+    description: 'Allow the shell tool on events other than workflow_dispatch, schedule and push. Disabled by default because their content can be attacker-controlled.'
     default: 'false'
 
 outputs:
