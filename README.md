@@ -19,7 +19,7 @@ Several other projects also give a model access to your repository. Many do more
 
 | Project | Models | Explores your repo | Consider it when |
 |---------|--------|:-:|------------------|
-| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway | yes | You want one small step that is read-only by default, with optional GitHub writes and JSON output |
+| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway, and OpenAI-compatible services | yes | You want one small step that is read-only by default, with optional GitHub writes and JSON output |
 | [GitHub Agentic Workflows](https://github.com/github/gh-aw) | Copilot, Claude, Codex, and other engines | yes | You want GitHub's own option, with sandboxing and separately validated writes |
 | [OpenCode](https://opencode.ai/docs/github) | Multiple providers | yes | You want an agent that also writes code and opens PRs |
 | [Deep Agent Action](https://github.com/dipjyotimetia/deep-agent-action) | Eight providers, including OpenAI-compatible endpoints | yes | You want a coding agent with approval steps and spending caps |
@@ -100,6 +100,22 @@ Default model: `mistral-large-latest`
     model: anthropic/claude-sonnet-4-6
     prompt: "Review this PR"
 ```
+
+### OpenAI-compatible services
+
+Use any service with an OpenAI-compatible Chat Completions API by setting `base-url` and `model`. For example, with [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/):
+
+```yaml
+- uses: owenbush/ai-code-action@v1
+  with:
+    provider: openai-compatible
+    base-url: https://api.cloudflare.com/client/v4/accounts/${{ secrets.CLOUDFLARE_ACCOUNT_ID }}/ai/v1
+    api-key: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    model: "@cf/google/gemma-4-26b-a4b-it"
+    prompt: "Review this PR"
+```
+
+Choose a model that supports function calling, because the action relies on tools. Your code and API key are sent to this address, so only use a service you trust. It must use `https`, except on `localhost`.
 
 ## Presets
 
@@ -311,9 +327,10 @@ jobs:
 | Input | Required | Default | Description |
 |-------|:--------:|---------|-------------|
 | `prompt` | yes | — | The task for the LLM |
-| `provider` | | `anthropic` | `anthropic`, `openai`, `google`, `mistral`, `gateway` |
+| `provider` | | `anthropic` | `anthropic`, `openai`, `google`, `mistral`, `gateway`, `openai-compatible` |
 | `api-key` | yes | — | Provider API key |
 | `model` | | provider default | Model identifier |
+| `base-url` | | — | API address, for `openai-compatible` only |
 | `system` | | built-in | System prompt override |
 | `preset` | | `code-review` | GitHub tools preset |
 | `tools` | | — | `local-files`, `shell` (comma-separated) |

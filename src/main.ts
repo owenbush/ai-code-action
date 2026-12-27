@@ -51,6 +51,7 @@ async function run(): Promise<void> {
   const apiKey = core.getInput('api-key', { required: true })
   core.setSecret(apiKey)
   const modelId = core.getInput('model') || undefined
+  const baseUrl = core.getInput('base-url') || undefined
   const system = core.getInput('system') || undefined
   const preset = core.getInput('preset') || 'code-review'
   const toolFlags = (core.getInput('tools') || '')
@@ -93,7 +94,7 @@ async function run(): Promise<void> {
   core.info(`GitHub writes: ${allowGithubWrites ? 'enabled' : 'disabled'}`)
   if (schema) core.info('Structured output: enabled')
 
-  const model = resolveModel(provider, modelId, apiKey)
+  const model = resolveModel(provider, modelId, apiKey, baseUrl)
   let sandbox: Sandbox | undefined
   if (toolFlags.includes('shell')) {
     const image = core.getInput('shell-image') || 'node:24'

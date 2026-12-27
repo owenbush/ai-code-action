@@ -82927,7 +82927,41 @@ const DEFAULT_MODELS = {
     mistral: 'mistral-large-latest',
 };
 const SUPPORTED_PROVIDERS = new Set(Object.keys(DEFAULT_MODELS));
-function resolveModel(provider, model, apiKey) {
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+/** The API key is sent to this address, so it must be encrypted or local. */
+function parseBaseUrl(raw) {
+    let url;
+    try {
+        url = new URL(raw);
+    }
+    catch {
+        throw new Error('Invalid base-url: it must be a full URL');
+    }
+    const isLocal = url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname);
+    if (url.protocol !== 'https:' && !isLocal) {
+        throw new Error('Invalid base-url: it must use https, except for localhost');
+    }
+    if (url.username || url.password || url.search || url.hash) {
+        throw new Error('Invalid base-url: it must not contain credentials, a query, or a fragment');
+    }
+    return url.href.replace(/\/+$/, '');
+}
+function resolveModel(provider, model, apiKey, baseUrl) {
+    if (provider === 'openai-compatible') {
+        if (!model || !baseUrl) {
+            throw new Error('The openai-compatible provider requires both "base-url" and "model"');
+        }
+        // Most compatible services only support Chat Completions, not the newer
+        // Responses API that createOpenAI uses by default
+        return createOpenAI({
+            apiKey,
+            baseURL: parseBaseUrl(baseUrl),
+            name: 'openai-compatible',
+        }).chat(model);
+    }
+    if (baseUrl) {
+        throw new Error('"base-url" only works with the openai-compatible provider');
+    }
     if (provider === 'gateway') {
         if (!model) {
             throw new Error('Gateway provider requires an explicit model (e.g. "anthropic/claude-sonnet-4-6")');
@@ -82936,7 +82970,7 @@ function resolveModel(provider, model, apiKey) {
         return gw(model);
     }
     if (!SUPPORTED_PROVIDERS.has(provider)) {
-        throw new Error(`Unknown provider "${provider}". Supported: ${[...SUPPORTED_PROVIDERS].join(', ')}, gateway`);
+        throw new Error(`Unknown provider "${provider}". Supported: ${[...SUPPORTED_PROVIDERS].join(', ')}, gateway, openai-compatible`);
     }
     const modelId = model || DEFAULT_MODELS[provider];
     switch (provider) {
@@ -108222,6 +108256,7 @@ async function run() {
     const apiKey = getInput('api-key', { required: true });
     core_setSecret(apiKey);
     const modelId = getInput('model') || undefined;
+    const baseUrl = getInput('base-url') || undefined;
     const system = getInput('system') || undefined;
     const preset = getInput('preset') || 'code-review';
     const toolFlags = (getInput('tools') || '')
@@ -108254,7 +108289,7 @@ async function run() {
     info(`GitHub writes: ${allowGithubWrites ? 'enabled' : 'disabled'}`);
     if (schema)
         info('Structured output: enabled');
-    const model = resolveModel(provider, modelId, apiKey);
+    const model = resolveModel(provider, modelId, apiKey, baseUrl);
     let sandbox;
     if (toolFlags.includes('shell')) {
         const image = getInput('shell-image') || 'node:24';

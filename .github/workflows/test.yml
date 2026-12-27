@@ -43,8 +43,10 @@ jobs:
 
       - uses: ./
         with:
-          provider: anthropic
-          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          provider: openai-compatible
+          base-url: https://api.cloudflare.com/client/v4/accounts/${{ secrets.CLOUDFLARE_ACCOUNT_ID }}/ai/v1
+          api-key: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          model: '@cf/google/gemma-4-26b-a4b-it'
           preset: code-review
           tools: local-files
           prompt: |

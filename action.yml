@@ -7,13 +7,15 @@ inputs:
     description: 'The task for the LLM'
     required: true
   provider:
-    description: 'LLM provider: anthropic, openai, google, mistral, gateway'
+    description: 'LLM provider: anthropic, openai, google, mistral, gateway, openai-compatible'
     default: 'anthropic'
   api-key:
     description: 'Provider API key'
     required: true
   model:
     description: 'Model identifier (e.g. claude-sonnet-4-6, gpt-4.1, gemini-2.5-pro)'
+  base-url:
+    description: 'API address for the openai-compatible provider (e.g. Cloudflare Workers AI, OpenRouter, Groq)'
   system:
     description: 'System prompt (overrides the built-in default)'
   preset:
