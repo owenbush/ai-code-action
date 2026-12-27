@@ -7,20 +7,26 @@ A multi-provider GitHub Action that gives any LLM agentic tool use over your rep
 
 ## Why this exists
 
-Most AI-powered GitHub Actions work like a one-shot question: you send a prompt, the model gives an answer, and that's it. If the model needs to look at your code to answer properly, you have to paste the code into the prompt yourself.
+The simplest AI GitHub Actions ask one question and get one answer. If the model needs to see your code, you have to paste it into the prompt.
 
-**Agentic tool use** changes that. Instead of one question and one answer, the model gets access to tools — it can read your files, browse your PR diff, search your codebase, and keep going back for more context until it has enough to give a useful response. Think of the difference between asking someone a question over email versus sitting them down at your computer.
+**Agentic tool use** changes that. The model can read your files, browse the PR diff, search the codebase, and keep going until it has enough context to give a useful answer.
 
-The problem is that actions with this capability today only work with a single AI provider. If you're using Claude, great — but if your team uses GPT-4 or Gemini, you're out of luck. And actions that do support multiple providers don't give the model any tools.
+This action does that in a single workflow step, with a choice of providers and no app to install. It is read-only by default. When you need it to act, [opt in to GitHub writes](#events) such as comments, labels, and reviews, so one action can cover both. It can also return JSON that matches [a schema you provide](#structured-output) for later steps to use.
 
-This action gives you both: **any provider, with real tool access to your repo**.
+### Alternatives
 
-| Action | Any provider | Can read your code |
-|--------|:-:|:-:|
-| claude-code-action | | yes |
-| vercel/ai-action | yes | |
-| PR-Agent, CodeRabbit | | |
-| **ai-code-action** | **yes** | **yes** |
+Several other projects also give a model access to your repository. Many do more than this one:
+
+| Project | Models | Explores your repo | Consider it when |
+|---------|--------|:-:|------------------|
+| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway | yes | You want one small step that is read-only by default, with optional GitHub writes and JSON output |
+| [GitHub Agentic Workflows](https://github.com/github/gh-aw) | Copilot, Claude, Codex, and other engines | yes | You want GitHub's own option, with sandboxing and separately validated writes |
+| [OpenCode](https://opencode.ai/docs/github) | Multiple providers | yes | You want an agent that also writes code and opens PRs |
+| [Deep Agent Action](https://github.com/dipjyotimetia/deep-agent-action) | Eight providers, including OpenAI-compatible endpoints | yes | You want a coding agent with approval steps and spending caps |
+| [claude-code-action](https://github.com/anthropics/claude-code-action) | Claude | yes | You use Claude and want the full Claude Code toolset |
+| [vercel/ai-action](https://github.com/vercel/ai-action) | Vercel AI Gateway | no | One prompt and one answer is enough |
+
+*Last checked December 2026. These projects change quickly, so check their docs for current features.*
 
 ## Quick start
 
@@ -107,7 +113,7 @@ Presets control which GitHub API tools the LLM can use. Powered by [@github-tool
 | `ci-ops` | Workflows, runs, jobs | CI/CD monitoring and management |
 | `maintainer` | All supported tools | Full repository management |
 
-By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them, subject to the [limits below](#github-write-tools).
+By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them, subject to the [limits below](#events).
 
 Every GitHub tool is limited to the repository the workflow runs in. Tools that reach beyond it (gists, forking, creating or searching repositories) are not available, even with a broader token.
 
