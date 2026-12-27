@@ -354,8 +354,9 @@ jobs:
 
 1. Reads action inputs and resolves the LLM provider/model via [Vercel AI SDK](https://ai-sdk.dev)
 2. Assembles tools from [@github-tools/sdk](https://github.com/vercel-labs/github-tools) presets + optional local tools
-3. Runs an agentic loop (`generateText` with `stopWhen`) — the LLM calls tools iteratively until it has enough context
-4. Posts the response as a PR comment (updates existing comment on re-runs) and sets action outputs
+3. On pull requests, adds the description, the changed files, and up to 30,000 characters of diffs to the prompt. Lockfiles and build output (`dist/`, source maps, minified files) are listed without their diffs
+4. Runs an agentic loop (`generateText` with `stopWhen`) — the LLM calls tools iteratively until it has enough context
+5. Posts the response as a PR comment (updates existing comment on re-runs) and sets action outputs
 
 ## License
 
