@@ -1,23 +1,32 @@
 # ai-code-action
 
+> [!WARNING]
+> **Not ready for production use.** This project is pre-release and still being hardened. The `@v1` tag used in the examples has not been published yet.
+
 A multi-provider GitHub Action that gives any LLM agentic tool use over your repository. Read files, explore code, analyze PRs, and post comments — with Anthropic, OpenAI, Google, Mistral, or 40+ providers via Vercel AI Gateway.
 
 ## Why this exists
 
-Most AI-powered GitHub Actions work like a one-shot question: you send a prompt, the model gives an answer, and that's it. If the model needs to look at your code to answer properly, you have to paste the code into the prompt yourself.
+The simplest AI GitHub Actions ask one question and get one answer. If the model needs to see your code, you have to paste it into the prompt.
 
-**Agentic tool use** changes that. Instead of one question and one answer, the model gets access to tools — it can read your files, browse your PR diff, search your codebase, and keep going back for more context until it has enough to give a useful response. Think of the difference between asking someone a question over email versus sitting them down at your computer.
+**Agentic tool use** changes that. The model can read your files, browse the PR diff, search the codebase, and keep going until it has enough context to give a useful answer.
 
-The problem is that actions with this capability today only work with a single AI provider. If you're using Claude, great — but if your team uses GPT-4 or Gemini, you're out of luck. And actions that do support multiple providers don't give the model any tools.
+This action does that in a single workflow step, with a choice of providers and no app to install. It is read-only by default. When you need it to act, [opt in to GitHub writes](#events) such as comments, labels, and reviews, so one action can cover both. It can also return JSON that matches [a schema you provide](#structured-output) for later steps to use.
 
-This action gives you both: **any provider, with real tool access to your repo**.
+### Alternatives
 
-| Action | Any provider | Can read your code |
-|--------|:-:|:-:|
-| claude-code-action | | yes |
-| vercel/ai-action | yes | |
-| PR-Agent, CodeRabbit | | |
-| **ai-code-action** | **yes** | **yes** |
+Several other projects also give a model access to your repository. Many do more than this one:
+
+| Project | Models | Explores your repo | Consider it when |
+|---------|--------|:-:|------------------|
+| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway, and OpenAI-compatible services | yes | You want one small step that is read-only by default, with optional GitHub writes and JSON output |
+| [GitHub Agentic Workflows](https://github.com/github/gh-aw) | Copilot, Claude, Codex, and other engines | yes | You want GitHub's own option, with sandboxing and separately validated writes |
+| [OpenCode](https://opencode.ai/docs/github) | Multiple providers | yes | You want an agent that also writes code and opens PRs |
+| [Deep Agent Action](https://github.com/dipjyotimetia/deep-agent-action) | Eight providers, including OpenAI-compatible endpoints | yes | You want a coding agent with approval steps and spending caps |
+| [claude-code-action](https://github.com/anthropics/claude-code-action) | Claude | yes | You use Claude and want the full Claude Code toolset |
+| [vercel/ai-action](https://github.com/vercel/ai-action) | Vercel AI Gateway | no | One prompt and one answer is enough |
+
+*Last checked December 2026. These projects change quickly, so check their docs for current features.*
 
 ## Quick start
 
@@ -92,6 +101,22 @@ Default model: `mistral-large-latest`
     prompt: "Review this PR"
 ```
 
+### OpenAI-compatible services
+
+Use any service with an OpenAI-compatible Chat Completions API by setting `base-url` and `model`. For example, with [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/):
+
+```yaml
+- uses: owenbush/ai-code-action@v1
+  with:
+    provider: openai-compatible
+    base-url: https://api.cloudflare.com/client/v4/accounts/${{ secrets.CLOUDFLARE_ACCOUNT_ID }}/ai/v1
+    api-key: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    model: "@cf/google/gemma-4-26b-a4b-it"
+    prompt: "Review this PR"
+```
+
+Choose a model that supports function calling, because the action relies on tools. Your code and API key are sent to this address, so only use a service you trust. It must use `https`, except on `localhost`.
+
 ## Presets
 
 Presets control which GitHub API tools the LLM can use. Powered by [@github-tools/sdk](https://github.com/vercel-labs/github-tools).
@@ -102,9 +127,11 @@ Presets control which GitHub API tools the LLM can use. Powered by [@github-tool
 | `issue-triage` | Issues, labels, search | Labeling and prioritizing issues |
 | `repo-explorer` | All read-only tools | Exploring and understanding repos |
 | `ci-ops` | Workflows, runs, jobs | CI/CD monitoring and management |
-| `maintainer` | All 42 tools | Full repository management |
+| `maintainer` | All supported tools | Full repository management |
 
-By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them.
+By default, GitHub write tools (creating comments, issues, merging PRs, etc.) are excluded from the tool set entirely — the model can't see or call them. Set `allow-github-writes: true` to include them, subject to the [limits below](#events).
+
+Every GitHub tool is limited to the repository the workflow runs in. Tools that reach beyond it (gists, forking, creating or searching repositories) are not available, even with a broader token.
 
 ## Local tools
 
@@ -122,31 +149,55 @@ Add local file access and shell execution with the `tools` input:
 | Flag | Tools added | Description |
 |------|-------------|-------------|
 | `local-files` | `read_file`, `list_directory`, `search_files` | Read and search the checked-out repo |
-| `shell` | `run_command` | Execute shell commands (tests, linters, builds) |
+| `shell` | `run_command` | Run commands (tests, linters, builds) in a [Docker sandbox](#shell-tool) |
 
 Combine them: `tools: local-files,shell`
 
 ## Security
 
+Pull requests, issues, and comments can contain text written to manipulate the model (prompt injection). No prompt wording reliably prevents that, so this action limits what a manipulated model can do.
+
+### Events
+
+| Event | Shell | GitHub writes (with `allow-github-writes: true`) |
+|-------|-------|--------------------------------------------------|
+| `workflow_dispatch`, `schedule`, `push` | Allowed | All supported writes |
+| `pull_request_target` | Action refuses to run | Action refuses to run |
+| Everything else | Needs `allow-shell-on-untrusted-events: true` | Comments, labels, issues, and non-approving reviews only |
+
+Be equally careful with other triggers that have access to secrets, such as `issue_comment` and `workflow_run`. Don't check out a stranger's PR branch in those workflows.
+
+### Prompt input
+
+PR content is passed to the model as marked, untrusted data, separate from your `prompt`. Don't paste untrusted values such as `${{ github.event.comment.body }}` into `prompt` or `system`: the model would treat them as your instructions.
+
+### Local file tools
+
+File tools can't leave the workspace, including through symlinks, and can't read `.git` or Google Cloud credential files. They can read everything else in the workspace, so don't write secrets to files there. Use `persist-credentials: false` with `actions/checkout` so the GitHub token isn't kept on disk.
+
 ### Shell tool
 
-The `run_command` tool gives the LLM full `bash -c` access in the workspace. Commands run with a 60-second timeout and truncated output, but there is no network restriction or command allowlist.
+Each command runs in a new Docker container, never directly on the runner:
 
-**On `pull_request` events, shell is disabled by default** because PR content (title, body, diff) is auto-injected into the system prompt and is attacker-controlled on public repos. A malicious PR could instruct the model to run arbitrary commands. Set `allow-shell-on-pr: true` only if you understand this risk and have mitigations in place (e.g. private repo, restricted runner, no secrets in the environment).
+- No network access
+- A copy of the repo, without `.git` or Google Cloud credential files. Changes carry over between commands and are deleted at the end, so they can't affect later workflow steps
+- No access to the action's API key, GitHub token, environment, or processes
+- A non-root user with no Linux capabilities and a read-only system
+- Limits of 60 seconds, 2 CPUs, 2 GB of memory, and 256 processes
 
-For non-PR events (e.g. `workflow_dispatch`, `schedule`), shell is allowed but you should still avoid passing untrusted input as the `prompt`.
+Set `shell-image` to an image with bash and the tools you need. Tools installed on the runner aren't available inside it. Install dependencies in an earlier step, because commands can't download anything.
 
-### GitHub write tools
+The shell tool needs Docker, Linux containers, and a non-root runner user, as on GitHub's Ubuntu runners. If they're missing, the action stops instead of running commands unprotected. Jobs that use `container:` aren't supported.
 
-By default, GitHub write tools are excluded entirely — the model never sees them. Set `allow-github-writes: true` to let the model create comments, issues, labels, etc. via the GitHub API. On public repos with PR triggers, this opens the same prompt injection vector — a malicious diff could instruct the model to post spam or close issues.
+Containers share the host's kernel, so this is strong isolation but not a guarantee. Prefer GitHub-hosted runners, which are discarded after each job. Command output still goes to the model and can appear in comments.
 
-### Secrets
+### Published output
 
-The runner environment may contain secrets (`ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, etc.). With `shell` enabled, a command like `env` could surface these as tool output, which flows into the model response and could be posted as a PR comment. GitHub's log masking does not cover PR comment bodies. Use scoped tokens with minimal permissions and avoid `shell` on public repos.
+The API key and GitHub token are removed from outputs and comments, and images are turned into links. This is a backstop: a model could still encode a secret in another form. Give the token the fewest permissions you can.
 
-### `pull_request_target`
+### Cost
 
-**Never use this action with `pull_request_target`** and secrets from the base repo. That trigger runs on the base branch with base-branch secrets but receives the PR head's content — combining it with this action gives an attacker code execution and secret access.
+`max-steps` and `max-total-tokens` limit each run. The token limit is checked between steps, so the last step can go over it. It relies on the token counts your provider reports. Each completed run logs its totals. Set a spending limit with your provider too.
 
 ## Structured output
 
@@ -177,8 +228,12 @@ Pass a JSON Schema to get structured output:
         }
       }
   id: analysis
-- run: echo "${{ steps.analysis.outputs.json }}"
+- run: echo "$ANALYSIS"
+  env:
+    ANALYSIS: ${{ steps.analysis.outputs.json }}
 ```
+
+**Always pass outputs through `env`, as above.** Model output is untrusted, and putting `${{ steps.analysis.outputs.json }}` directly in `run` would let it execute commands.
 
 ## Examples
 
@@ -199,6 +254,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: owenbush/ai-code-action@v1
         with:
           provider: anthropic
@@ -251,11 +308,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci
       - uses: owenbush/ai-code-action@v1
         with:
           provider: anthropic
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           tools: local-files,shell
+          shell-image: node:24
           max-steps: 25
           comment: false
           prompt: "Run the test suite and analyze any failures. Suggest fixes."
@@ -266,18 +327,21 @@ jobs:
 | Input | Required | Default | Description |
 |-------|:--------:|---------|-------------|
 | `prompt` | yes | — | The task for the LLM |
-| `provider` | | `anthropic` | `anthropic`, `openai`, `google`, `mistral`, `gateway` |
+| `provider` | | `anthropic` | `anthropic`, `openai`, `google`, `mistral`, `gateway`, `openai-compatible` |
 | `api-key` | yes | — | Provider API key |
 | `model` | | provider default | Model identifier |
+| `base-url` | | — | API address, for `openai-compatible` only |
 | `system` | | built-in | System prompt override |
 | `preset` | | `code-review` | GitHub tools preset |
 | `tools` | | — | `local-files`, `shell` (comma-separated) |
+| `shell-image` | | `node:24` | Docker image for the shell tool |
 | `max-steps` | | `15` | Maximum agentic loop iterations (1-100) |
 | `comment` | | `true` | Post result as PR comment |
+| `max-total-tokens` | | `500000` | Stop the loop after this many tokens |
 | `schema` | | — | JSON Schema for structured output |
 | `github-token` | | `${{ github.token }}` | GitHub token |
 | `allow-github-writes` | | `false` | Allow model-initiated GitHub API writes |
-| `allow-shell-on-pr` | | `false` | Allow shell tool on pull_request events |
+| `allow-shell-on-untrusted-events` | | `false` | Allow shell on events strangers can influence |
 
 ## Outputs
 

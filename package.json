@@ -9,7 +9,8 @@
   },
   "scripts": {
     "build": "ncc build src/main.ts -o dist --source-map --license licenses.txt",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc --outDir .test-build --declaration false && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@actions/core": "^3.0.1",

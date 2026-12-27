@@ -1,19 +1,14 @@
-// GITHUB_WRITE_TOOLS is the security boundary for allow-github-writes.
-// If @github-tools/sdk adds new write tools, this set must include them.
-// Pin to the current major version and audit the changelog on upgrades.
-import { createGithubTools, GITHUB_WRITE_TOOLS } from '@github-tools/sdk'
 import * as core from '@actions/core'
+import {
+  resolveGithubTools,
+  type GithubToolOptions,
+  type Preset,
+} from './github-tools.js'
 import { readFile } from './tools/read-file.js'
 import { listDirectory } from './tools/list-directory.js'
 import { searchFiles } from './tools/search-files.js'
-import { runCommand } from './tools/run-command.js'
-
-type Preset =
-  | 'code-review'
-  | 'issue-triage'
-  | 'repo-explorer'
-  | 'ci-ops'
-  | 'maintainer'
+import { createRunCommand } from './tools/run-command.js'
+import type { Sandbox } from './sandbox.js'
 
 const VALID_PRESETS = new Set<string>([
   'code-review',
@@ -29,20 +24,14 @@ const LOCAL_FILE_TOOLS = {
   search_files: searchFiles,
 } as const
 
-const SHELL_TOOLS = {
-  run_command: runCommand,
-} as const
-
 const VALID_FLAGS = new Set(['local-files', 'shell'])
 
-const WRITE_TOOL_NAMES = new Set(Object.keys(GITHUB_WRITE_TOOLS))
-
 export function resolveTools(
-  token: string,
   preset: string,
   toolFlags: string[],
-  allowGithubWrites: boolean,
-) {
+  github: Omit<GithubToolOptions, 'preset'>,
+  sandbox?: Sandbox,
+): Record<string, any> {
   if (!VALID_PRESETS.has(preset)) {
     throw new Error(
       `Invalid preset "${preset}". Valid presets: ${[...VALID_PRESETS].join(', ')}`,
@@ -55,23 +44,14 @@ export function resolveTools(
     }
   }
 
-  const githubTools = createGithubTools({
-    token,
-    preset: preset as Preset,
-  })
-
-  let tools: Record<string, any> = {}
-  for (const [name, t] of Object.entries(githubTools)) {
-    if (!allowGithubWrites && WRITE_TOOL_NAMES.has(name)) continue
-    tools[name] = t
-  }
+  let tools = resolveGithubTools({ ...github, preset: preset as Preset })
 
   if (toolFlags.includes('local-files')) {
     tools = { ...tools, ...LOCAL_FILE_TOOLS }
   }
 
-  if (toolFlags.includes('shell')) {
-    tools = { ...tools, ...SHELL_TOOLS }
+  if (sandbox) {
+    tools = { ...tools, run_command: createRunCommand(sandbox) }
   }
 
   return tools

@@ -10,11 +10,42 @@ export interface OutputOptions {
   githubToken: string
 }
 
+/** The account this token posts as, e.g. "github-actions[bot]". */
+async function getOwnLogin(
+  octokit: ReturnType<typeof github.getOctokit>,
+): Promise<string> {
+  try {
+    const { viewer } = await octokit.graphql<{ viewer: { login: string } }>(
+      '{ viewer { login } }',
+    )
+    return viewer.login
+  } catch {
+    return 'github-actions[bot]'
+  }
+}
+
+/** Anyone can post a comment containing the marker, so check the author too. */
+export function isOwnMarkerComment(
+  comment: { body?: string; user: { login: string } | null },
+  ownLogin: string,
+): boolean {
+  return (
+    comment.user?.login === ownLogin &&
+    comment.body?.startsWith(COMMENT_MARKER) === true
+  )
+}
+
+/** Show images as links: loading one could send data to an outside server. */
+export function neutralizeImages(markdown: string): string {
+  return markdown.replace(/!\[/g, '\\![').replace(/<(?=\/?(img|picture|source|video|audio)\b)/gi, '&lt;')
+}
+
 async function findMarkerComment(
   octokit: ReturnType<typeof github.getOctokit>,
   owner: string,
   repo: string,
   issueNumber: number,
+  ownLogin: string,
 ): Promise<number | null> {
   let page = 1
   while (true) {
@@ -26,7 +57,7 @@ async function findMarkerComment(
       page,
     })
 
-    const existing = comments.find((c) => c.body?.startsWith(COMMENT_MARKER))
+    const existing = comments.find((c) => isOwnMarkerComment(c, ownLogin))
     if (existing) return existing.id
 
     if (comments.length < 100) return null
@@ -51,13 +82,14 @@ export async function writeOutput(options: OutputOptions): Promise<void> {
 
   const octokit = github.getOctokit(options.githubToken)
   const { owner, repo } = github.context.repo
-  const body = `${COMMENT_MARKER}\n${options.text}`
+  const body = `${COMMENT_MARKER}\n${neutralizeImages(options.text)}`
 
   const existingId = await findMarkerComment(
     octokit,
     owner,
     repo,
     pr.number,
+    await getOwnLogin(octokit),
   )
 
   if (existingId) {
