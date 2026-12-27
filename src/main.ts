@@ -4,6 +4,7 @@ import { assertEventAllowed, assertShellAllowed, isTrustedEvent } from './policy
 import { redactSecrets } from './redact.js'
 import { resolveModel } from './resolve-model.js'
 import { resolveTools } from './resolve-tools.js'
+import { createSandbox, type Sandbox } from './sandbox.js'
 import { runAgentLoop } from './agent-loop.js'
 import { writeOutput } from './output.js'
 
@@ -26,6 +27,19 @@ function getPositiveInt(name: string, fallback: string): number {
     throw new Error(`Invalid ${name}: "${raw}"`)
   }
   return value
+}
+
+function warnCleanup(err: unknown): void {
+  core.warning(`Could not clean up the shell sandbox: ${err}`)
+}
+
+/** GitHub sends these signals when a workflow run is cancelled. */
+function cleanUpOnCancel(sandbox: Sandbox): void {
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      sandbox.close().catch(warnCleanup).finally(() => process.exit(1))
+    })
+  }
 }
 
 async function run(): Promise<void> {
@@ -80,12 +94,20 @@ async function run(): Promise<void> {
   if (schema) core.info('Structured output: enabled')
 
   const model = resolveModel(provider, modelId, apiKey)
+  let sandbox: Sandbox | undefined
+  if (toolFlags.includes('shell')) {
+    const image = core.getInput('shell-image') || 'node:24'
+    core.info(`Shell sandbox: ${image}`)
+    sandbox = await createSandbox(image)
+    cleanUpOnCancel(sandbox)
+  }
+
   const tools = resolveTools(preset, toolFlags, {
     ...github.context.repo,
     token: githubToken,
     allowWrites: allowGithubWrites,
     trustedEvent: isTrustedEvent(eventName),
-  })
+  }, sandbox)
 
   const result = await runAgentLoop({
     model,
@@ -96,7 +118,7 @@ async function run(): Promise<void> {
     maxTotalTokens,
     schema,
     githubToken,
-  })
+  }).finally(() => sandbox?.close().catch(warnCleanup))
 
   core.info(
     `Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`,

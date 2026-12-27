@@ -22,6 +22,8 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts
       - run: npm test
+        env:
+          REQUIRE_DOCKER: 'true'
       - run: npm audit --audit-level=high
       - name: Check dist matches the source
         run: |

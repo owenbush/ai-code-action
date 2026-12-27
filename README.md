@@ -133,7 +133,7 @@ Add local file access and shell execution with the `tools` input:
 | Flag | Tools added | Description |
 |------|-------------|-------------|
 | `local-files` | `read_file`, `list_directory`, `search_files` | Read and search the checked-out repo |
-| `shell` | `run_command` | Execute shell commands (tests, linters, builds) |
+| `shell` | `run_command` | Run commands (tests, linters, builds) in a [Docker sandbox](#shell-tool) |
 
 Combine them: `tools: local-files,shell`
 
@@ -161,7 +161,19 @@ File tools can't leave the workspace, including through symlinks, and can't read
 
 ### Shell tool
 
-`run_command` gives the model full `bash -c` access with no network restriction or command allowlist. Commands don't inherit the action's secrets, but **this is not a sandbox**: a command runs as the same user as the action and could still find the API key or token on the runner. Only enable it when you trust everything the model will read.
+Each command runs in a new Docker container, never directly on the runner:
+
+- No network access
+- A copy of the repo, without `.git` or Google Cloud credential files. Changes carry over between commands and are deleted at the end, so they can't affect later workflow steps
+- No access to the action's API key, GitHub token, environment, or processes
+- A non-root user with no Linux capabilities and a read-only system
+- Limits of 60 seconds, 2 CPUs, 2 GB of memory, and 256 processes
+
+Set `shell-image` to an image with bash and the tools you need. Tools installed on the runner aren't available inside it. Install dependencies in an earlier step, because commands can't download anything.
+
+The shell tool needs Docker, Linux containers, and a non-root runner user, as on GitHub's Ubuntu runners. If they're missing, the action stops instead of running commands unprotected. Jobs that use `container:` aren't supported.
+
+Containers share the host's kernel, so this is strong isolation but not a guarantee. Prefer GitHub-hosted runners, which are discarded after each job. Command output still goes to the model and can appear in comments.
 
 ### Published output
 
@@ -282,11 +294,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: npm ci
       - uses: owenbush/ai-code-action@v1
         with:
           provider: anthropic
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           tools: local-files,shell
+          shell-image: node:24
           max-steps: 25
           comment: false
           prompt: "Run the test suite and analyze any failures. Suggest fixes."
@@ -303,6 +317,7 @@ jobs:
 | `system` | | built-in | System prompt override |
 | `preset` | | `code-review` | GitHub tools preset |
 | `tools` | | — | `local-files`, `shell` (comma-separated) |
+| `shell-image` | | `node:24` | Docker image for the shell tool |
 | `max-steps` | | `15` | Maximum agentic loop iterations (1-100) |
 | `comment` | | `true` | Post result as PR comment |
 | `max-total-tokens` | | `500000` | Stop the loop after this many tokens |

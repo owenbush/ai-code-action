@@ -7,7 +7,8 @@ import {
 import { readFile } from './tools/read-file.js'
 import { listDirectory } from './tools/list-directory.js'
 import { searchFiles } from './tools/search-files.js'
-import { runCommand } from './tools/run-command.js'
+import { createRunCommand } from './tools/run-command.js'
+import type { Sandbox } from './sandbox.js'
 
 const VALID_PRESETS = new Set<string>([
   'code-review',
@@ -23,16 +24,13 @@ const LOCAL_FILE_TOOLS = {
   search_files: searchFiles,
 } as const
 
-const SHELL_TOOLS = {
-  run_command: runCommand,
-} as const
-
 const VALID_FLAGS = new Set(['local-files', 'shell'])
 
 export function resolveTools(
   preset: string,
   toolFlags: string[],
   github: Omit<GithubToolOptions, 'preset'>,
+  sandbox?: Sandbox,
 ): Record<string, any> {
   if (!VALID_PRESETS.has(preset)) {
     throw new Error(
@@ -52,8 +50,8 @@ export function resolveTools(
     tools = { ...tools, ...LOCAL_FILE_TOOLS }
   }
 
-  if (toolFlags.includes('shell')) {
-    tools = { ...tools, ...SHELL_TOOLS }
+  if (sandbox) {
+    tools = { ...tools, run_command: createRunCommand(sandbox) }
   }
 
   return tools

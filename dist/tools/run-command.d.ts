@@ -1,5 +1,5 @@
-export declare function commandEnv(source?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
-export declare const runCommand: ({
+import type { Sandbox } from '../sandbox.js';
+export declare function createRunCommand(sandbox: Sandbox): ({
     title?: string;
     providerOptions?: import("@ai-sdk/provider-utils").ProviderOptions;
     metadata?: import("@ai-sdk/provider").JSONObject;

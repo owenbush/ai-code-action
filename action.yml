@@ -21,6 +21,9 @@ inputs:
     default: 'code-review'
   tools:
     description: 'Additional tool flags: local-files, shell (comma-separated)'
+  shell-image:
+    description: 'Docker image the shell tool runs commands in. It must include bash and the tools your commands need.'
+    default: 'node:24'
   max-steps:
     description: 'Maximum agentic loop iterations (1-100)'
     default: '15'

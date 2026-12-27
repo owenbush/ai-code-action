@@ -31,7 +31,6 @@ const lib = (f) => import(`../.test-build/${f}.js`)
 const { readFile } = await lib('tools/read-file')
 const { listDirectory } = await lib('tools/list-directory')
 const { searchFiles } = await lib('tools/search-files')
-const { runCommand } = await lib('tools/run-command')
 const { assertShellAllowed } = await lib('policy')
 const { isToolAllowed, guardArgs, resolveGithubTools } = await lib('github-tools')
 const { buildUserPrompt, tokenBudget } = await lib('agent-loop')
@@ -71,12 +70,6 @@ test('search_files never returns credentials or linked files', async () => {
   assert.equal(await search({ pattern: 'CANARY' }), 'No matches found.')
   assert.equal(await search({ pattern: 'CANARY', glob: '*.json' }), 'No matches found.')
   assert.match(await search({ pattern: 'hello' }), /ok\.txt/)
-})
-
-test('run_command does not inherit action inputs', async () => {
-  const out = await runCommand.execute({ command: 'env' }, {})
-  assert.doesNotMatch(out, /CANARY|INPUT_/)
-  assert.match(out, /PATH=/)
 })
 
 test('shell needs an opt-in on every untrusted event', () => {
@@ -182,7 +175,8 @@ test('published text has no live images or known secrets', () => {
 
 // The published bundle, run the way GitHub runs it
 function runBundle(event, inputs = {}) {
-  const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: event, GITHUB_REPOSITORY: 'me/app' }
+  // Only node's folder is on PATH, so docker can't be found
+  const env = { PATH: path.dirname(process.execPath), GITHUB_EVENT_NAME: event, GITHUB_REPOSITORY: 'me/app' }
   const all = { prompt: 'p', 'api-key': 'fake-api-key', 'github-token': 'fake-token', comment: 'false',
     'allow-github-writes': 'false', 'allow-shell-on-untrusted-events': 'false', ...inputs }
   for (const [k, v] of Object.entries(all)) env[`INPUT_${k.toUpperCase()}`] = v
@@ -199,4 +193,10 @@ test('bundle refuses shell on issue_comment', () => {
   const r = runBundle('issue_comment', { tools: 'shell' })
   assert.equal(r.status, 1)
   assert.match(r.stdout, /shell tool is disabled on "issue_comment"/)
+})
+
+test('bundle refuses to run shell without a sandbox', () => {
+  const r = runBundle('workflow_dispatch', { tools: 'shell' })
+  assert.equal(r.status, 1)
+  assert.match(r.stdout, /needs Docker with Linux containers/)
 })

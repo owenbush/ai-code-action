@@ -90877,60 +90877,17 @@ const searchFiles = tool({
 ;// CONCATENATED MODULE: ./src/tools/run-command.ts
 
 
-
-
-
-const run_command_execFileAsync = (0,external_node_util_.promisify)(external_node_child_process_namespaceObject.execFile);
-const TIMEOUT_MS = 60_000;
-/**
- * Only these variables reach the command. The action's own environment holds
- * the API key and GitHub token (INPUT_*). This stops accidental leaks; it is
- * not a sandbox, since a command runs as the same user as the action.
- */
-const ENV_ALLOWLIST = [
-    'PATH', 'HOME', 'USER', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'CI',
-    'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_TEMP', 'RUNNER_TOOL_CACHE',
-    'GITHUB_ACTIONS', 'GITHUB_WORKSPACE', 'GITHUB_REPOSITORY', 'GITHUB_SHA',
-    'GITHUB_REF', 'JAVA_HOME', 'GOROOT', 'GOPATH',
-];
-function commandEnv(source = process.env) {
-    return Object.fromEntries(ENV_ALLOWLIST.filter((k) => source[k] !== undefined).map((k) => [
-        k,
-        source[k],
-    ]));
+function createRunCommand(sandbox) {
+    return tool({
+        description: 'Run a bash command, such as tests or linters, in an isolated container with a copy of the repository. ' +
+            'There is no network and no .git directory. File changes are visible to later commands but not to other tools, ' +
+            'and are discarded at the end. Commands time out after 60 seconds.',
+        inputSchema: object({
+            command: schemas_string().describe('The bash command to run'),
+        }),
+        execute: ({ command }) => sandbox.run(command),
+    });
 }
-const runCommand = tool({
-    description: 'Execute a shell command in the repository workspace. Use for running tests, linters, build scripts, etc. Commands time out after 60 seconds. WARNING: This tool has full shell access — do not use with untrusted prompts.',
-    inputSchema: object({
-        command: schemas_string().describe('The shell command to execute'),
-    }),
-    execute: async ({ command }) => {
-        try {
-            const { stdout, stderr } = await run_command_execFileAsync('bash', ['-c', command], {
-                cwd: workspace,
-                env: commandEnv(),
-                timeout: TIMEOUT_MS,
-                maxBuffer: 1024 * 1024,
-            });
-            const output = [
-                'Exit code: 0',
-                stdout ? `\nStdout:\n${stdout.slice(0, 10_000)}` : '',
-                stderr ? `\nStderr:\n${stderr.slice(0, 5_000)}` : '',
-            ].join('');
-            return output;
-        }
-        catch (err) {
-            const exitCode = err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-                ? 'buffer exceeded'
-                : err.killed
-                    ? 'timed out'
-                    : err.code ?? 'unknown';
-            const stderr = err.stderr?.slice(0, 5_000) ?? '';
-            const stdout = err.stdout?.slice(0, 10_000) ?? '';
-            return `Exit code: ${exitCode}\n${stdout ? `Stdout:\n${stdout}\n` : ''}${stderr ? `Stderr:\n${stderr}` : ''}`;
-        }
-    },
-});
 
 ;// CONCATENATED MODULE: ./src/resolve-tools.ts
 
@@ -90951,11 +90908,8 @@ const LOCAL_FILE_TOOLS = {
     list_directory: listDirectory,
     search_files: searchFiles,
 };
-const SHELL_TOOLS = {
-    run_command: runCommand,
-};
 const VALID_FLAGS = new Set(['local-files', 'shell']);
-function resolveTools(preset, toolFlags, github) {
+function resolveTools(preset, toolFlags, github, sandbox) {
     if (!VALID_PRESETS.has(preset)) {
         throw new Error(`Invalid preset "${preset}". Valid presets: ${[...VALID_PRESETS].join(', ')}`);
     }
@@ -90968,10 +90922,171 @@ function resolveTools(preset, toolFlags, github) {
     if (toolFlags.includes('local-files')) {
         tools = { ...tools, ...LOCAL_FILE_TOOLS };
     }
-    if (toolFlags.includes('shell')) {
-        tools = { ...tools, ...SHELL_TOOLS };
+    if (sandbox) {
+        tools = { ...tools, run_command: createRunCommand(sandbox) };
     }
     return tools;
+}
+
+;// CONCATENATED MODULE: external "node:os"
+const external_node_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:os");
+var external_node_os_default = /*#__PURE__*/__nccwpck_require__.n(external_node_os_namespaceObject);
+;// CONCATENATED MODULE: ./src/sandbox.ts
+
+
+
+
+
+
+
+const sandbox_execFileAsync = (0,external_node_util_.promisify)(external_node_child_process_namespaceObject.execFile);
+const COMMAND_TIMEOUT_MS = 60_000;
+const PULL_TIMEOUT_MS = 5 * 60_000;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+/** What the docker CLI itself needs. None of this reaches the container. */
+function dockerEnv() {
+    const keep = ['PATH', 'HOME', 'DOCKER_HOST', 'DOCKER_CONFIG', 'DOCKER_CONTEXT'];
+    return Object.fromEntries(keep.filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+}
+function docker(args, timeout) {
+    return sandbox_execFileAsync('docker', args, {
+        env: dockerEnv(),
+        timeout,
+        killSignal: 'SIGKILL',
+        maxBuffer: MAX_OUTPUT_BYTES,
+    });
+}
+/** Must start with a letter or digit so it can't be read as a docker option. */
+function assertValidImage(image) {
+    if (!/^[a-z0-9][a-z0-9._\-/:@]*$/i.test(image)) {
+        throw new Error(`Invalid shell-image: "${image}"`);
+    }
+}
+function dockerRunArgs(options) {
+    const { name, image, dir, uid, gid, command } = options;
+    return [
+        'run', '--rm', '--init', '--name', name,
+        '--pull', 'never',
+        '--network', 'none',
+        '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges',
+        '--user', `${uid}:${gid}`,
+        '--pids-limit', '256',
+        '--memory', '2g', '--memory-swap', '2g',
+        '--cpus', '2',
+        '--read-only',
+        '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777',
+        '--mount', `type=bind,src=${dir},dst=/work`,
+        '--workdir', '/work',
+        '--env', 'HOME=/tmp', '--env', 'CI=true',
+        '--log-driver', 'none',
+        '--no-healthcheck',
+        '--entrypoint', 'bash',
+        image, '-c', command,
+    ];
+}
+/** Copy the repo without credentials. Links stay links, so none are followed. */
+async function copyWorkspace() {
+    const parent = await promises_default().realpath(process.env.RUNNER_TEMP || external_node_os_default().tmpdir());
+    const root = await promises_default().realpath(workspace);
+    const dir = await promises_default().mkdtemp(external_node_path_default().join(parent, 'ai-code-action-'));
+    try {
+        await promises_default().cp(root, dir, {
+            recursive: true,
+            verbatimSymlinks: true,
+            filter: async (source) => {
+                if (source === root)
+                    return true;
+                if (isBlockedName(external_node_path_default().basename(source)))
+                    return false;
+                const stat = await promises_default().lstat(source);
+                return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
+            },
+        });
+        return dir;
+    }
+    catch (err) {
+        await promises_default().rm(dir, { recursive: true, force: true });
+        throw err;
+    }
+}
+/**
+ * Prepare a sandbox for model-written commands. Every failure here throws:
+ * there is no fallback that runs commands directly on the runner.
+ */
+async function createSandbox(image, timeoutMs = COMMAND_TIMEOUT_MS) {
+    assertValidImage(image);
+    const uid = process.getuid?.();
+    const gid = process.getgid?.();
+    if (!uid || gid === undefined) {
+        throw new Error('The shell tool needs a Linux runner with a non-root user');
+    }
+    let serverOs = '';
+    try {
+        const { stdout } = await docker(['version', '--format', '{{.Server.Os}}'], 30_000);
+        serverOs = stdout.trim();
+    }
+    catch {
+        // Reported below
+    }
+    if (serverOs !== 'linux') {
+        throw new Error('The shell tool needs Docker with Linux containers to sandbox commands, and it is not available on this runner');
+    }
+    try {
+        await docker(['image', 'inspect', image], 30_000);
+    }
+    catch {
+        await docker(['pull', '--quiet', image], PULL_TIMEOUT_MS);
+    }
+    const dir = await copyWorkspace();
+    const running = new Set();
+    // Killing the docker CLI leaves its container running, so remove it by name
+    const remove = async (name) => {
+        await docker(['rm', '--force', name], 30_000).catch(() => { });
+        running.delete(name);
+    };
+    const sandbox = {
+        async run(command) {
+            const name = `ai-code-action-${(0,external_node_crypto_.randomUUID)()}`;
+            running.add(name);
+            const args = dockerRunArgs({ name, image, dir, uid, gid, command });
+            try {
+                const { stdout, stderr } = await docker(args, timeoutMs);
+                return formatResult('0', stdout, stderr);
+            }
+            catch (err) {
+                const status = err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+                    ? 'stopped: too much output'
+                    : err.killed
+                        ? 'timed out'
+                        : String(err.code ?? 'unknown');
+                return formatResult(status, err.stdout ?? '', err.stderr ?? '');
+            }
+            finally {
+                await remove(name);
+            }
+        },
+        async close() {
+            await Promise.all([...running].map(remove));
+            await promises_default().rm(dir, { recursive: true, force: true });
+        },
+    };
+    // Catch a missing bash, or a folder Docker can't see, before the model starts
+    const probe = await sandbox.run('true');
+    if (probe !== 'Exit code: 0') {
+        await sandbox.close();
+        throw new Error(`The shell sandbox could not start with "${image}". ${probe}`);
+    }
+    return sandbox;
+}
+function formatResult(status, stdout, stderr) {
+    return [
+        `Exit code: ${status}`,
+        stdout && `Stdout:\n${stdout.slice(0, 10_000)}`,
+        stderr && `Stderr:\n${stderr.slice(0, 5_000)}`,
+    ]
+        .filter(Boolean)
+        .join('\n');
 }
 
 ;// CONCATENATED MODULE: ./node_modules/ai/dist/index.js
@@ -108070,6 +108185,7 @@ async function writeOutput(options) {
 
 
 
+
 function getBooleanInputSafe(name) {
     try {
         return getBooleanInput(name);
@@ -108086,6 +108202,17 @@ function getPositiveInt(name, fallback) {
         throw new Error(`Invalid ${name}: "${raw}"`);
     }
     return value;
+}
+function warnCleanup(err) {
+    warning(`Could not clean up the shell sandbox: ${err}`);
+}
+/** GitHub sends these signals when a workflow run is cancelled. */
+function cleanUpOnCancel(sandbox) {
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+        process.once(signal, () => {
+            sandbox.close().catch(warnCleanup).finally(() => process.exit(1));
+        });
+    }
 }
 async function run() {
     const { eventName } = github_context;
@@ -108128,12 +108255,19 @@ async function run() {
     if (schema)
         info('Structured output: enabled');
     const model = resolveModel(provider, modelId, apiKey);
+    let sandbox;
+    if (toolFlags.includes('shell')) {
+        const image = getInput('shell-image') || 'node:24';
+        info(`Shell sandbox: ${image}`);
+        sandbox = await createSandbox(image);
+        cleanUpOnCancel(sandbox);
+    }
     const tools = resolveTools(preset, toolFlags, {
         ...github_context.repo,
         token: githubToken,
         allowWrites: allowGithubWrites,
         trustedEvent: isTrustedEvent(eventName),
-    });
+    }, sandbox);
     const result = await runAgentLoop({
         model,
         tools,
@@ -108143,7 +108277,7 @@ async function run() {
         maxTotalTokens,
         schema,
         githubToken,
-    });
+    }).finally(() => sandbox?.close().catch(warnCleanup));
     info(`Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`);
     const secrets = [apiKey, githubToken];
     await writeOutput({
