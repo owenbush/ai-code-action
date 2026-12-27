@@ -18,6 +18,15 @@ export function assertEventAllowed(eventName: string): void {
   }
 }
 
+/** There is no opt-out: strangers must not be able to choose code changes. */
+export function assertLocalWriteAllowed(eventName: string): void {
+  if (isTrustedEvent(eventName)) return
+  throw new Error(
+    `The local-write tools are not available on "${eventName}" events because their content can be ` +
+      `attacker-controlled. Use one of: ${[...TRUSTED_EVENTS].join(', ')}.`,
+  )
+}
+
 export function assertShellAllowed(
   eventName: string,
   allowOnUntrusted: boolean,

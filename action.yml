@@ -22,10 +22,13 @@ inputs:
     description: 'GitHub tools preset: code-review, issue-triage, repo-explorer, ci-ops, maintainer'
     default: 'code-review'
   tools:
-    description: 'Additional tool flags: local-files, shell (comma-separated)'
+    description: 'Additional tool flags: local-files, local-write, shell (comma-separated). local-write proposes file changes in a pull request, and needs a workflow_dispatch, schedule or push event.'
   shell-image:
     description: 'Docker image the shell tool runs commands in. It must include bash and the tools your commands need.'
     default: 'node:24'
+  pr-title:
+    description: 'Title of the pull request that local-write opens'
+    default: 'Changes from AI Code Action'
   max-steps:
     description: 'Maximum agentic loop iterations (1-100)'
     default: '15'
@@ -52,6 +55,8 @@ outputs:
     description: "The LLM's final text response"
   json:
     description: 'Structured output (when schema provided)'
+  pull-request-url:
+    description: 'Link to the pull request opened by local-write, if anything changed'
 
 runs:
   using: 'node24'

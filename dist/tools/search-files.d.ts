@@ -1,4 +1,4 @@
-export declare const searchFiles: ({
+export declare const createSearchFiles: (root?: string) => ({
     title?: string;
     providerOptions?: import("@ai-sdk/provider-utils").ProviderOptions;
     metadata?: import("@ai-sdk/provider").JSONObject;

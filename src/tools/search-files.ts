@@ -8,7 +8,7 @@ const execFileAsync = promisify(execFile)
 
 const MAX_LINE_LENGTH = 500
 
-export const searchFiles = tool({
+export const createSearchFiles = (root = workspace) => tool({
   description:
     'Search for a pattern across files in the repository using grep. Returns matching lines with file paths and line numbers.',
   inputSchema: z.object({
@@ -46,7 +46,7 @@ export const searchFiles = tool({
 
     try {
       const { stdout } = await execFileAsync('grep', args, {
-        cwd: workspace,
+        cwd: root,
         maxBuffer: 1024 * 1024,
         timeout: 30_000,
       })

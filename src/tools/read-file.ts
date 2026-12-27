@@ -1,18 +1,18 @@
 import { tool } from 'ai'
 import { z } from 'zod'
 import fs from 'node:fs/promises'
-import { safePath } from './workspace.js'
+import { safePath, workspace } from './workspace.js'
 
 const MAX_BYTES = 100_000
 
-export const readFile = tool({
+export const createReadFile = (root = workspace) => tool({
   description:
     'Read a file in the repository. Files over 100 KB are truncated.',
   inputSchema: z.object({
     path: z.string().describe('Relative path to the file from the repo root'),
   }),
   execute: async ({ path: filePath }) => {
-    const resolved = await safePath(filePath)
+    const resolved = await safePath(filePath, root)
     // Reject FIFOs and devices before opening: opening one can block forever
     if (!(await fs.stat(resolved)).isFile()) {
       throw new Error(`"${filePath}" is not a regular file`)

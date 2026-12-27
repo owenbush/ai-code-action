@@ -15,6 +15,8 @@ export interface AgentLoopResult {
     steps: number;
     toolCalls: any[];
     usage: LanguageModelUsage;
+    /** False if a limit stopped the model before it was done. */
+    finished: boolean;
 }
 /**
  * Append PR content to the task as clearly marked data. The random tag stops

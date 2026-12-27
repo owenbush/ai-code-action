@@ -1,0 +1,38 @@
+name: Manual run
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: What the model should do
+        required: true
+        default: Run the tests with "node --test test/pr-diff.test.mjs", then fix one unclear sentence in README.md. Summarize both.
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The sandbox has no network, so install and compile first
+      - run: npm ci --ignore-scripts
+      - run: npx tsc --outDir .test-build --declaration false
+
+      - uses: ./
+        with:
+          provider: openai-compatible
+          base-url: https://api.cloudflare.com/client/v4/accounts/${{ secrets.CLOUDFLARE_ACCOUNT_ID }}/ai/v1
+          api-key: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          model: '@cf/google/gemma-4-26b-a4b-it'
+          tools: local-write,shell
+          prompt: ${{ inputs.prompt }}

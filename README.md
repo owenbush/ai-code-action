@@ -19,7 +19,7 @@ Several other projects also give a model access to your repository. Many do more
 
 | Project | Models | Explores your repo | Consider it when |
 |---------|--------|:-:|------------------|
-| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway, and OpenAI-compatible services | yes | You want one small step that is read-only by default, with optional GitHub writes and JSON output |
+| **ai-code-action** | Anthropic, OpenAI, Google, Mistral, Vercel AI Gateway, and OpenAI-compatible services | yes | You want one small step that is read-only by default, with optional GitHub writes, pull requests, and JSON output |
 | [GitHub Agentic Workflows](https://github.com/github/gh-aw) | Copilot, Claude, Codex, and other engines | yes | You want GitHub's own option, with sandboxing and separately validated writes |
 | [OpenCode](https://opencode.ai/docs/github) | Multiple providers | yes | You want an agent that also writes code and opens PRs |
 | [Deep Agent Action](https://github.com/dipjyotimetia/deep-agent-action) | Eight providers, including OpenAI-compatible endpoints | yes | You want a coding agent with approval steps and spending caps |
@@ -135,7 +135,7 @@ Every GitHub tool is limited to the repository the workflow runs in. Tools that 
 
 ## Local tools
 
-Add local file access and shell execution with the `tools` input:
+Add local file access, file changes, and shell execution with the `tools` input:
 
 ```yaml
 - uses: owenbush/ai-code-action@v1
@@ -149,9 +149,10 @@ Add local file access and shell execution with the `tools` input:
 | Flag | Tools added | Description |
 |------|-------------|-------------|
 | `local-files` | `read_file`, `list_directory`, `search_files` | Read and search the checked-out repo |
+| `local-write` | The above, plus `write_file`, `edit_file`, `delete_file` | Change files and [open a pull request](#file-changes) |
 | `shell` | `run_command` | Run commands (tests, linters, builds) in a [Docker sandbox](#shell-tool) |
 
-Combine them: `tools: local-files,shell`
+Combine them: `tools: local-write,shell`
 
 ## Security
 
@@ -159,11 +160,11 @@ Pull requests, issues, and comments can contain text written to manipulate the m
 
 ### Events
 
-| Event | Shell | GitHub writes (with `allow-github-writes: true`) |
-|-------|-------|--------------------------------------------------|
-| `workflow_dispatch`, `schedule`, `push` | Allowed | All supported writes |
-| `pull_request_target` | Action refuses to run | Action refuses to run |
-| Everything else | Needs `allow-shell-on-untrusted-events: true` | Comments, labels, issues, and non-approving reviews only |
+| Event | Shell | File changes (`local-write`) | GitHub writes (with `allow-github-writes: true`) |
+|-------|-------|------------------------------|--------------------------------------------------|
+| `workflow_dispatch`, `schedule`, `push` | Allowed | Allowed | All supported writes |
+| `pull_request_target` | Action refuses to run | Action refuses to run | Action refuses to run |
+| Everything else | Needs `allow-shell-on-untrusted-events: true` | Never | Comments, labels, issues, and non-approving reviews only |
 
 Be equally careful with other triggers that have access to secrets, such as `issue_comment` and `workflow_run`. Don't check out a stranger's PR branch in those workflows.
 
@@ -175,12 +176,35 @@ PR content is passed to the model as marked, untrusted data, separate from your 
 
 File tools can't leave the workspace, including through symlinks, and can't read `.git` or Google Cloud credential files. They can read everything else in the workspace, so don't write secrets to files there. Use `persist-credentials: false` with `actions/checkout` so the GitHub token isn't kept on disk.
 
+### File changes
+
+With `local-write`, the model edits a temporary copy of the repo. When it finishes, the action puts the changes in a new branch and opens a pull request for you to review. The model never runs git or touches your checkout. If nothing changed, no pull request is opened.
+
+To use it:
+
+1. Check out the repo first, on the branch the workflow runs on
+2. Give the job `contents: write` and `pull-requests: write`
+3. Turn on **Allow GitHub Actions to create and approve pull requests** under Settings > Actions > General
+
+These changes are left out, and listed in the pull request:
+
+- Files in `.github/workflows` and `.github/actions`, because a changed workflow could run with your secrets before anyone reviews it
+- Google Cloud credential files
+- New or changed links
+- Files that use a git filter, such as Git LFS
+
+Files ignored by `.gitignore` are never included. A run can change up to 300 files and 5 MB.
+
+Use the default `github-token`. GitHub doesn't start push or pull request workflows for branches made with it, so your CI won't run on the pull request until someone acts on it, such as by closing and reopening it. A personal access token would start those workflows straight away, running code the model wrote before anyone has seen it.
+
+A model can still write bad or harmful code, so review these pull requests as you would a stranger's. Each run opens a new one, so scheduled workflows can build up several.
+
 ### Shell tool
 
 Each command runs in a new Docker container, never directly on the runner:
 
 - No network access
-- A copy of the repo, without `.git` or Google Cloud credential files. Changes carry over between commands and are deleted at the end, so they can't affect later workflow steps
+- A copy of the repo, without `.git` or Google Cloud credential files. Changes carry over between commands and are shared with the file tools. They are deleted at the end, unless `local-write` puts them in a pull request
 - No access to the action's API key, GitHub token, environment, or processes
 - A non-root user with no Linux capabilities and a read-only system
 - Limits of 60 seconds, 2 CPUs, 2 GB of memory, and 256 processes
@@ -322,6 +346,34 @@ jobs:
           prompt: "Run the test suite and analyze any failures. Suggest fixes."
 ```
 
+### Fix lint errors and open a pull request
+
+```yaml
+name: Fix Lint Errors
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - uses: owenbush/ai-code-action@v1
+        with:
+          provider: anthropic
+          api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          tools: local-write,shell
+          pr-title: Fix lint errors
+          prompt: "Run npm run lint, fix the errors in src/, and run it again to check. Summarize what you changed."
+```
+
 ## Inputs
 
 | Input | Required | Default | Description |
@@ -333,7 +385,8 @@ jobs:
 | `base-url` | | — | API address, for `openai-compatible` only |
 | `system` | | built-in | System prompt override |
 | `preset` | | `code-review` | GitHub tools preset |
-| `tools` | | — | `local-files`, `shell` (comma-separated) |
+| `tools` | | — | `local-files`, `local-write`, `shell` (comma-separated) |
+| `pr-title` | | `Changes from AI Code Action` | Title of the pull request `local-write` opens |
 | `shell-image` | | `node:24` | Docker image for the shell tool |
 | `max-steps` | | `15` | Maximum agentic loop iterations (1-100) |
 | `comment` | | `true` | Post result as PR comment |
@@ -349,6 +402,7 @@ jobs:
 |--------|-------------|
 | `text` | The LLM's final text response |
 | `json` | Structured output (when `schema` is provided) |
+| `pull-request-url` | Link to the pull request `local-write` opened, if anything changed |
 
 ## How it works
 
@@ -357,6 +411,7 @@ jobs:
 3. On pull requests, adds the description, the changed files, and up to 30,000 characters of diffs to the prompt. Lockfiles and build output (`dist/`, source maps, minified files) are listed without their diffs
 4. Runs an agentic loop (`generateText` with `stopWhen`) — the LLM calls tools iteratively until it has enough context
 5. Posts the response as a PR comment (updates existing comment on re-runs) and sets action outputs
+6. With `local-write`, opens a pull request with any file changes
 
 ## License
 

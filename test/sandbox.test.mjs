@@ -20,6 +20,8 @@ process.env.RUNNER_TEMP = runnerTemp
 process.env['INPUT_API-KEY'] = 'CANARY'
 
 const { createSandbox, assertValidImage } = await import('../.test-build/sandbox.js')
+const { createWorkCopy } = await import('../.test-build/work-copy.js')
+const { collectChanges } = await import('../.test-build/changes.js')
 
 test('image names cannot be docker options', () => {
   for (const bad of ['--privileged', '-v/:/host', '', 'a b', 'x;y']) {
@@ -37,9 +39,11 @@ const hasDocker = spawnSync('docker', ['version', '--format', '{{.Server.Os}}'],
 const skip = !hasDocker && !process.env.REQUIRE_DOCKER && 'Docker is not running'
 
 const image = 'bash:5'
-const sandbox = skip ? null : await createSandbox(image, 20_000)
+const copy = await createWorkCopy()
+const sandbox = skip ? null : await createSandbox(copy, image, 20_000)
 after(async () => {
   await sandbox?.close()
+  await copy.close()
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 const check = (name, fn) => test(`sandbox: ${name}`, { skip }, fn)
@@ -89,7 +93,7 @@ const containers = () => execFileSync('docker',
   ['ps', '-aq', '--filter', 'name=ai-code-action-'], { encoding: 'utf8' }).trim()
 
 check('stops and removes containers that run too long or print too much', async () => {
-  const quick = await createSandbox(image, 3_000)
+  const quick = await createSandbox(copy, image, 3_000)
   try {
     assert.match(await quick.run('sleep 60'), /timed out/)
     assert.match(await quick.run('yes'), /too much output/)
@@ -101,14 +105,42 @@ check('stops and removes containers that run too long or print too much', async 
 
 check('fails at startup when the image has no bash', async () => {
   const before = fs.readdirSync(runnerTemp).length
-  await assert.rejects(createSandbox('busybox:1'), /could not start/)
+  await assert.rejects(createSandbox(copy, 'busybox:1'), /could not start/)
   assert.equal(fs.readdirSync(runnerTemp).length, before)
 })
 
-check('close deletes the copy', async () => {
+test('closing the working copy deletes it', async () => {
   const before = fs.readdirSync(runnerTemp).length
-  const extra = await createSandbox(image)
+  const extra = await createWorkCopy()
   assert.equal(fs.readdirSync(runnerTemp).length, before + 1)
   await extra.close()
   assert.equal(fs.readdirSync(runnerTemp).length, before)
+})
+
+check('command changes are collected, but never files outside the copy', async () => {
+  // A real checkout, next to a folder holding a secret
+  const repo = path.join(tmp, 'repo')
+  const outside = path.join(tmp, 'outside')
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true })
+  fs.mkdirSync(outside)
+  fs.writeFileSync(path.join(outside, 'a.txt'), 'CANARY')
+  fs.writeFileSync(path.join(repo, 'src', 'a.txt'), 'a')
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'b')
+  const git = (...args) => execFileSync('git',
+    ['-c', 'user.name=t', '-c', 'user.email=t@t.test', '-c', 'commit.gpgsign=false', ...args], { cwd: repo })
+  git('init', '-q')
+  git('add', '.')
+  git('commit', '-qm', 'base')
+
+  const work = path.join(tmp, 'work')
+  fs.cpSync(repo, work, { recursive: true, filter: (s) => path.basename(s) !== '.git' })
+  const box = await createSandbox({ ...copy, dir: work }, image, 20_000)
+  assert.match(await box.run(`echo fixed > b.txt; rm -r src; ln -s ${outside} src; ln -s ${outside}/a.txt new; mkfifo pipe`),
+    /Exit code: 0/)
+  // Prove the trap works: on the host, this path now leads to the secret
+  assert.equal(fs.readFileSync(path.join(work, 'src', 'a.txt'), 'utf8'), 'CANARY')
+
+  const { changes, leftOut } = await collectChanges(repo, work)
+  assert.deepEqual(changes.map((c) => [c.path, c.content.toString()]), [['b.txt', 'fixed\n']])
+  assert.deepEqual(leftOut.map((l) => l.path).sort(), ['new', 'src', 'src/a.txt'])
 })

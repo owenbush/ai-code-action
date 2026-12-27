@@ -1,10 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import { promisify } from 'node:util'
-import { isBlockedName, workspace } from './tools/workspace.js'
+import type { WorkCopy } from './work-copy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -72,34 +69,13 @@ export function dockerRunArgs(options: {
   ]
 }
 
-/** Copy the repo without credentials. Links stay links, so none are followed. */
-async function copyWorkspace(): Promise<string> {
-  const parent = await fs.realpath(process.env.RUNNER_TEMP || os.tmpdir())
-  const root = await fs.realpath(workspace)
-  const dir = await fs.mkdtemp(path.join(parent, 'ai-code-action-'))
-  try {
-    await fs.cp(root, dir, {
-      recursive: true,
-      verbatimSymlinks: true,
-      filter: async (source) => {
-        if (source === root) return true
-        if (isBlockedName(path.basename(source))) return false
-        const stat = await fs.lstat(source)
-        return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink()
-      },
-    })
-    return dir
-  } catch (err) {
-    await fs.rm(dir, { recursive: true, force: true })
-    throw err
-  }
-}
-
 /**
  * Prepare a sandbox for model-written commands. Every failure here throws:
  * there is no fallback that runs commands directly on the runner.
+ * The caller closes the working copy, after closing the sandbox.
  */
 export async function createSandbox(
+  copy: WorkCopy,
   image: string,
   timeoutMs = COMMAND_TIMEOUT_MS,
 ): Promise<Sandbox> {
@@ -130,12 +106,17 @@ export async function createSandbox(
     await docker(['pull', '--quiet', image], PULL_TIMEOUT_MS)
   }
 
-  const dir = await copyWorkspace()
   const running = new Set<string>()
 
   // Killing the docker CLI leaves its container running, so remove it by name
   const remove = async (name: string) => {
-    await docker(['rm', '--force', name], 30_000).catch(() => {})
+    try {
+      await docker(['rm', '--force', name], 30_000)
+    } catch (err: any) {
+      if (!/no such container|already in progress/i.test(err.stderr ?? '')) {
+        copy.markUnsafe('A command could not be stopped, so its files can no longer be trusted')
+      }
+    }
     running.delete(name)
   }
 
@@ -143,7 +124,7 @@ export async function createSandbox(
     async run(command) {
       const name = `ai-code-action-${randomUUID()}`
       running.add(name)
-      const args = dockerRunArgs({ name, image, dir, uid, gid, command })
+      const args = dockerRunArgs({ name, image, dir: copy.dir, uid, gid, command })
       try {
         const { stdout, stderr } = await docker(args, timeoutMs)
         return formatResult('0', stdout, stderr)
@@ -161,7 +142,6 @@ export async function createSandbox(
     },
     async close() {
       await Promise.all([...running].map(remove))
-      await fs.rm(dir, { recursive: true, force: true })
     },
   }
 

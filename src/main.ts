@@ -1,12 +1,16 @@
 import * as core from '@actions/core'
 import * as github from '@actions/github'
-import { assertEventAllowed, assertShellAllowed, isTrustedEvent } from './policy.js'
+import { collectChanges, currentCommit } from './changes.js'
+import { assertEventAllowed, assertLocalWriteAllowed, assertShellAllowed, isTrustedEvent } from './policy.js'
+import { publishChanges } from './publish.js'
 import { redactSecrets } from './redact.js'
 import { resolveModel } from './resolve-model.js'
 import { resolveTools } from './resolve-tools.js'
 import { createSandbox, type Sandbox } from './sandbox.js'
 import { formatUsage, runAgentLoop } from './agent-loop.js'
 import { writeOutput } from './output.js'
+import { workspace } from './tools/workspace.js'
+import { createWorkCopy } from './work-copy.js'
 
 function getBooleanInputSafe(name: string): boolean {
   try {
@@ -30,14 +34,14 @@ function getPositiveInt(name: string, fallback: string): number {
 }
 
 function warnCleanup(err: unknown): void {
-  core.warning(`Could not clean up the shell sandbox: ${err}`)
+  core.warning(`Could not clean up the working copy: ${err}`)
 }
 
 /** GitHub sends these signals when a workflow run is cancelled. */
-function cleanUpOnCancel(sandbox: Sandbox): void {
+function cleanUpOnCancel(cleanUp: () => Promise<void>): void {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {
-      sandbox.close().catch(warnCleanup).finally(() => process.exit(1))
+      cleanUp().finally(() => process.exit(1))
     })
   }
 }
@@ -82,9 +86,15 @@ async function run(): Promise<void> {
     )
   }
 
-  if (toolFlags.includes('shell')) {
-    assertShellAllowed(eventName, allowShellOnUntrusted)
+  const useShell = toolFlags.includes('shell')
+  if (useShell) assertShellAllowed(eventName, allowShellOnUntrusted)
+
+  const useWrite = toolFlags.includes('local-write')
+  if (useWrite) {
+    assertLocalWriteAllowed(eventName)
+    if (!githubToken) throw new Error('github-token is required for local-write')
   }
+  const prTitle = core.getInput('pr-title') || 'Changes from AI Code Action'
 
   core.info(`Provider: ${provider}`)
   core.info(`Model: ${modelId || '(default)'}`)
@@ -95,44 +105,73 @@ async function run(): Promise<void> {
   if (schema) core.info('Structured output: enabled')
 
   const model = resolveModel(provider, modelId, apiKey, baseUrl)
+  const commit = useWrite ? await currentCommit(workspace) : ''
+  // The model never works on the checkout itself when it can change files
+  const copy = useShell || useWrite ? await createWorkCopy() : undefined
   let sandbox: Sandbox | undefined
-  if (toolFlags.includes('shell')) {
-    const image = core.getInput('shell-image') || 'node:24'
-    core.info(`Shell sandbox: ${image}`)
-    sandbox = await createSandbox(image)
-    cleanUpOnCancel(sandbox)
+  const cleanUp = async () => {
+    await sandbox?.close().catch(warnCleanup)
+    await copy?.close().catch(warnCleanup)
   }
 
-  const tools = resolveTools(preset, toolFlags, {
-    ...github.context.repo,
-    token: githubToken,
-    allowWrites: allowGithubWrites,
-    trustedEvent: isTrustedEvent(eventName),
-  }, sandbox)
+  try {
+    if (copy) cleanUpOnCancel(cleanUp)
+    if (copy && useShell) {
+      const image = core.getInput('shell-image') || 'node:24'
+      core.info(`Shell sandbox: ${image}`)
+      sandbox = await createSandbox(copy, image)
+    }
 
-  const result = await runAgentLoop({
-    model,
-    tools,
-    system,
-    prompt,
-    maxSteps,
-    maxTotalTokens,
-    schema,
-    githubToken,
-  }).finally(() => sandbox?.close().catch(warnCleanup))
+    const tools = resolveTools(preset, toolFlags, {
+      ...github.context.repo,
+      token: githubToken,
+      allowWrites: allowGithubWrites,
+      trustedEvent: isTrustedEvent(eventName),
+    }, copy, sandbox)
 
-  core.info(
-    `Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`,
-  )
-  core.info(formatUsage(result.usage))
+    const result = await runAgentLoop({
+      model,
+      tools,
+      system,
+      prompt,
+      maxSteps,
+      maxTotalTokens,
+      schema,
+      githubToken,
+    })
 
-  const secrets = [apiKey, githubToken]
-  await writeOutput({
-    text: redactSecrets(result.text, secrets),
-    json: result.json && redactSecrets(result.json, secrets),
-    comment,
-    githubToken,
-  })
+    core.info(
+      `Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`,
+    )
+    core.info(formatUsage(result.usage))
+    if (!result.finished) core.warning('The model stopped before it finished')
+
+    const secrets = [apiKey, githubToken]
+    await writeOutput({
+      text: redactSecrets(result.text, secrets),
+      json: result.json && redactSecrets(result.json, secrets),
+      comment,
+      githubToken,
+    })
+
+    if (copy && useWrite) {
+      const set = await copy.exclusive(() => collectChanges(workspace, copy.dir))
+      for (const { path, reason } of set.leftOut) {
+        core.warning(`Left out ${JSON.stringify(path)}: ${reason}`)
+      }
+      if (!set.changes.length) {
+        core.info('No changes to propose')
+      } else {
+        const url = await publishChanges({
+          set, commit, title: prTitle, text: result.text, finished: result.finished, githubToken, secrets,
+        })
+        core.setOutput('pull-request-url', url)
+        core.info(`Opened a pull request with ${set.changes.length} changed files: ${url}`)
+      }
+    }
+  } finally {
+    await cleanUp()
+  }
 }
 
 run().catch((error) => {

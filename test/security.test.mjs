@@ -28,10 +28,10 @@ process.env['INPUT_API-KEY'] = 'CANARY'
 after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
 const lib = (f) => import(`../.test-build/${f}.js`)
-const { readFile } = await lib('tools/read-file')
-const { listDirectory } = await lib('tools/list-directory')
-const { searchFiles } = await lib('tools/search-files')
-const { assertShellAllowed } = await lib('policy')
+const readFile = (await lib('tools/read-file')).createReadFile()
+const listDirectory = (await lib('tools/list-directory')).createListDirectory()
+const searchFiles = (await lib('tools/search-files')).createSearchFiles()
+const { assertLocalWriteAllowed, assertShellAllowed } = await lib('policy')
 const { isToolAllowed, guardArgs, resolveGithubTools } = await lib('github-tools')
 const { buildUserPrompt, formatUsage, tokenBudget } = await lib('agent-loop')
 const { isOwnMarkerComment, neutralizeImages } = await lib('output')
@@ -81,6 +81,13 @@ test('shell needs an opt-in on every untrusted event', () => {
 })
 
 const ctx = { owner: 'me', repo: 'app', trustedEvent: false }
+
+test('local-write only runs on trusted events', () => {
+  for (const e of ['workflow_dispatch', 'schedule', 'push']) assertLocalWriteAllowed(e)
+  for (const e of ['pull_request', 'issues', 'issue_comment', 'workflow_run', 'made_up']) {
+    assert.throws(() => assertLocalWriteAllowed(e), /not available/)
+  }
+})
 
 test('GitHub tools are allowlisted', () => {
   const allowed = (n, allowWrites, trustedEvent) => isToolAllowed(n, { allowWrites, trustedEvent })
@@ -200,6 +207,12 @@ test('bundle refuses shell on issue_comment', () => {
   const r = runBundle('issue_comment', { tools: 'shell' })
   assert.equal(r.status, 1)
   assert.match(r.stdout, /shell tool is disabled on "issue_comment"/)
+})
+
+test('bundle refuses local-write on issues', () => {
+  const r = runBundle('issues', { tools: 'local-write', 'allow-shell-on-untrusted-events': 'true' })
+  assert.equal(r.status, 1)
+  assert.match(r.stdout, /local-write tools are not available on "issues"/)
 })
 
 test('bundle refuses to run shell without a sandbox', () => {

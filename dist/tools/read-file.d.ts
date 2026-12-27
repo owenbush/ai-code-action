@@ -1,4 +1,4 @@
-export declare const readFile: ({
+export declare const createReadFile: (root?: string) => ({
     title?: string;
     providerOptions?: import("@ai-sdk/provider-utils").ProviderOptions;
     metadata?: import("@ai-sdk/provider").JSONObject;

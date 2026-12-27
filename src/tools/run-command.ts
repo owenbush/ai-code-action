@@ -6,8 +6,7 @@ export function createRunCommand(sandbox: Sandbox) {
   return tool({
     description:
       'Run a bash command, such as tests or linters, in an isolated container with a copy of the repository. ' +
-      'There is no network and no .git directory. File changes are visible to later commands but not to other tools, ' +
-      'and are discarded at the end. Commands time out after 60 seconds.',
+      'There is no network and no .git directory. File changes are visible to later commands and to the other file tools. Commands time out after 60 seconds.',
     inputSchema: z.object({
       command: z.string().describe('The bash command to run'),
     }),

@@ -4,11 +4,13 @@ import {
   type GithubToolOptions,
   type Preset,
 } from './github-tools.js'
-import { readFile } from './tools/read-file.js'
-import { listDirectory } from './tools/list-directory.js'
-import { searchFiles } from './tools/search-files.js'
+import { createReadFile } from './tools/read-file.js'
+import { createListDirectory } from './tools/list-directory.js'
+import { createSearchFiles } from './tools/search-files.js'
+import { createWriteTools } from './tools/write-tools.js'
 import { createRunCommand } from './tools/run-command.js'
 import type { Sandbox } from './sandbox.js'
+import type { WorkCopy } from './work-copy.js'
 
 const VALID_PRESETS = new Set<string>([
   'code-review',
@@ -18,18 +20,27 @@ const VALID_PRESETS = new Set<string>([
   'maintainer',
 ])
 
-const LOCAL_FILE_TOOLS = {
-  read_file: readFile,
-  list_directory: listDirectory,
-  search_files: searchFiles,
-} as const
+const VALID_FLAGS = new Set(['local-files', 'local-write', 'shell'])
 
-const VALID_FLAGS = new Set(['local-files', 'shell'])
+/** Make tools that share a working copy wait for each other. */
+function takeTurns(tools: Record<string, any>, copy: WorkCopy): Record<string, any> {
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, original]) => [
+      name,
+      {
+        ...original,
+        execute: (args: unknown, context: unknown) =>
+          copy.exclusive(async () => original.execute(args, context)),
+      },
+    ]),
+  )
+}
 
 export function resolveTools(
   preset: string,
   toolFlags: string[],
   github: Omit<GithubToolOptions, 'preset'>,
+  copy?: WorkCopy,
   sandbox?: Sandbox,
 ): Record<string, any> {
   if (!VALID_PRESETS.has(preset)) {
@@ -44,15 +55,25 @@ export function resolveTools(
     }
   }
 
-  let tools = resolveGithubTools({ ...github, preset: preset as Preset })
+  const canWrite = toolFlags.includes('local-write')
+  let local: Record<string, any> = {}
 
-  if (toolFlags.includes('local-files')) {
-    tools = { ...tools, ...LOCAL_FILE_TOOLS }
+  // Writing is little use without reading, so local-write includes both
+  if (canWrite || toolFlags.includes('local-files')) {
+    local = {
+      read_file: createReadFile(copy?.dir),
+      list_directory: createListDirectory(copy?.dir),
+      search_files: createSearchFiles(copy?.dir),
+    }
   }
-
-  if (sandbox) {
-    tools = { ...tools, run_command: createRunCommand(sandbox) }
+  if (canWrite) {
+    if (!copy) throw new Error('local-write needs a working copy')
+    Object.assign(local, createWriteTools(copy.dir))
   }
+  if (sandbox) local.run_command = createRunCommand(sandbox)
 
-  return tools
+  return {
+    ...resolveGithubTools({ ...github, preset: preset as Preset }),
+    ...(copy ? takeTurns(local, copy) : local),
+  }
 }

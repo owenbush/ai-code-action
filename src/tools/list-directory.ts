@@ -2,7 +2,7 @@ import { tool } from 'ai'
 import { z } from 'zod'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { isBlockedName, safePath } from './workspace.js'
+import { isBlockedName, safePath, workspace } from './workspace.js'
 
 const MAX_ENTRIES = 1_000
 
@@ -32,7 +32,7 @@ async function listRecursive(
   return results
 }
 
-export const listDirectory = tool({
+export const createListDirectory = (root = workspace) => tool({
   description:
     'List files and directories in the repository. Skips .git and node_modules.',
   inputSchema: z.object({
@@ -49,9 +49,9 @@ export const listDirectory = tool({
       .describe('Maximum directory depth to recurse (1-5)'),
   }),
   execute: async ({ path: dirPath, depth }) => {
-    const root = await safePath('.')
-    const resolved = await safePath(dirPath)
-    const files = await listRecursive(root, resolved, depth)
+    const realRoot = await safePath('.', root)
+    const resolved = await safePath(dirPath, root)
+    const files = await listRecursive(realRoot, resolved, depth)
     if (files.length > MAX_ENTRIES) {
       return [
         ...files.slice(0, MAX_ENTRIES),

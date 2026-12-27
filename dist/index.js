@@ -39402,6 +39402,243 @@ function getOctokit(token, options, ...additionalPlugins) {
     return new GitHubWithPlugins(getOctokitOptions(token, options));
 }
 //# sourceMappingURL=github.js.map
+;// CONCATENATED MODULE: external "node:child_process"
+const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
+;// CONCATENATED MODULE: external "node:fs/promises"
+const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs/promises");
+var promises_default = /*#__PURE__*/__nccwpck_require__.n(promises_namespaceObject);
+;// CONCATENATED MODULE: external "node:path"
+const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
+var external_node_path_default = /*#__PURE__*/__nccwpck_require__.n(external_node_path_namespaceObject);
+// EXTERNAL MODULE: external "node:util"
+var external_node_util_ = __nccwpck_require__(7975);
+;// CONCATENATED MODULE: ./src/tools/workspace.ts
+
+
+const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+/**
+ * Files that hold credentials inside a checkout:
+ * - .git: actions/checkout can store the GitHub token in .git/config
+ * - gha-creds-*.json: written by google-github-actions/auth
+ */
+function isBlockedName(name) {
+    const lower = name.toLowerCase();
+    return lower === '.git' || /^gha-creds-.*\.json$/.test(lower);
+}
+/** Changing a workflow could run code with secrets before anyone reviews it. */
+function isProtectedPath(relative) {
+    return /^\.github\/(workflows|actions)(\/|$)/i.test(relative.split((external_node_path_default()).sep).join('/'));
+}
+function assertInside(root, target, requested) {
+    const rel = external_node_path_default().relative(root, target);
+    if (rel === '..' || rel.startsWith('..' + (external_node_path_default()).sep) || external_node_path_default().isAbsolute(rel)) {
+        throw new Error(`Path "${requested}" escapes the workspace`);
+    }
+    if (rel.split((external_node_path_default()).sep).some(isBlockedName)) {
+        throw new Error(`Path "${requested}" is blocked`);
+    }
+}
+/**
+ * Resolve a model-supplied path to a real path inside `root`.
+ * Checked before and after following symlinks: a repo can contain a link to
+ * /proc/self/environ or to its own .git directory.
+ */
+async function safePath(requested, root = workspace) {
+    const lexical = external_node_path_default().resolve(root, requested);
+    assertInside(external_node_path_default().resolve(root), lexical, requested);
+    const [realRoot, realTarget] = await Promise.all([
+        promises_default().realpath(root),
+        promises_default().realpath(lexical),
+    ]);
+    assertInside(realRoot, realTarget, requested);
+    return realTarget;
+}
+/**
+ * Resolve a path to write, which may not exist yet. Links are refused anywhere
+ * in the path, so a write always lands where its name says.
+ */
+async function safeWritePath(requested, root) {
+    const realRoot = await promises_default().realpath(root);
+    const target = external_node_path_default().resolve(realRoot, requested);
+    assertInside(realRoot, target, requested);
+    const relative = external_node_path_default().relative(realRoot, target);
+    if (isProtectedPath(relative)) {
+        throw new Error(`Path "${requested}" is blocked: workflow files can't be changed`);
+    }
+    const parts = relative.split((external_node_path_default()).sep);
+    let current = realRoot;
+    for (const [i, part] of parts.entries()) {
+        current = external_node_path_default().join(current, part);
+        const isLast = i === parts.length - 1;
+        const stat = await promises_default().lstat(current).catch((err) => {
+            if (err.code === 'ENOENT')
+                return undefined;
+            throw err;
+        });
+        if (!stat)
+            break;
+        if (isLast ? !stat.isFile() : !stat.isDirectory()) {
+            throw new Error(`Path "${requested}" is not a regular file in a regular folder`);
+        }
+    }
+    return target;
+}
+
+
+;// CONCATENATED MODULE: ./src/changes.ts
+
+
+
+
+
+const execFileAsync = (0,external_node_util_.promisify)(external_node_child_process_namespaceObject.execFile);
+const MAX_FILES = 300;
+const MAX_TOTAL_BYTES = 5_000_000;
+/**
+ * Run a read-only git command. It uses the checkout's own .git, which the
+ * model can't write to, and gets none of the action's secrets.
+ */
+async function git(root, workTree, args) {
+    const { PATH, HOME } = process.env;
+    const { stdout } = await execFileAsync('git', [
+        '-c', 'core.fsmonitor=false',
+        '-c', `safe.directory=${root}`,
+        `--git-dir=${external_node_path_default().join(root, '.git')}`,
+        `--work-tree=${workTree}`,
+        ...args,
+    ], {
+        cwd: workTree,
+        env: { PATH, HOME, GIT_OPTIONAL_LOCKS: '0' },
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 60_000,
+    });
+    return stdout;
+}
+/** The commit the checkout is on. */
+async function currentCommit(root) {
+    try {
+        return (await git(root, root, ['rev-parse', '--verify', 'HEAD'])).trim();
+    }
+    catch {
+        throw new Error('local-write needs the repository checked out first, with actions/checkout');
+    }
+}
+/**
+ * Like lstat, but undefined if the file is missing, and "linked" if a folder on
+ * the way to it is a link: a command could point one at files outside the copy.
+ */
+async function statInside(root, relative) {
+    const full = external_node_path_default().join(root, relative);
+    try {
+        const parent = external_node_path_default().dirname(full);
+        if ((await promises_default().realpath(parent)) !== parent)
+            return 'linked';
+        return await promises_default().lstat(full);
+    }
+    catch (err) {
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR')
+            return undefined;
+        throw err;
+    }
+}
+const isExecutable = (stat) => (stat.mode & 0o100) !== 0;
+/**
+ * Compare the model's copy with the untouched checkout. Ignored files, and
+ * files that earlier workflow steps created, are not changes.
+ */
+async function collectChanges(checkout, copy) {
+    const [root, dir] = await Promise.all([promises_default().realpath(checkout), promises_default().realpath(copy)]);
+    const [index, untracked] = await Promise.all([
+        git(root, dir, ['ls-files', '--stage', '-z']),
+        git(root, dir, ['ls-files', '--others', '--exclude-standard', '-z']),
+    ]);
+    const tracked = new Set();
+    const submodules = [];
+    for (const entry of index.split('\0').filter(Boolean)) {
+        const name = entry.slice(entry.indexOf('\t') + 1);
+        if (entry.startsWith('160000'))
+            submodules.push(name + '/');
+        else
+            tracked.add(name);
+    }
+    // A trailing slash marks a nested repository
+    const added = untracked.split('\0').filter((name) => name && !name.endsWith('/'));
+    const changes = [];
+    const leftOut = [];
+    let totalBytes = 0;
+    for (const name of new Set([...tracked, ...added])) {
+        if (submodules.some((prefix) => name.startsWith(prefix)))
+            continue;
+        const [before, after] = await Promise.all([statInside(root, name), statInside(dir, name)]);
+        if (before === 'linked' || after === 'linked') {
+            leftOut.push({ path: name, reason: 'its folder was replaced by a link' });
+            continue;
+        }
+        if (!before && !after)
+            continue;
+        let content = null;
+        if (after?.isFile()) {
+            const old = before?.isFile() && before.size === after.size ? before : undefined;
+            if (!old && after.size > MAX_TOTAL_BYTES) {
+                throw new Error(`"${name}" is too large to publish: the limit is ${MAX_TOTAL_BYTES} bytes`);
+            }
+            content = await promises_default().readFile(external_node_path_default().join(dir, name));
+            if (old && isExecutable(old) === isExecutable(after) &&
+                content.equals(await promises_default().readFile(external_node_path_default().join(root, name))))
+                continue;
+        }
+        else if (after) {
+            // Not a regular file. An unchanged link is fine, anything else is refused
+            if (before?.isSymbolicLink() && after.isSymbolicLink() &&
+                (await promises_default().readlink(external_node_path_default().join(root, name))) === (await promises_default().readlink(external_node_path_default().join(dir, name))))
+                continue;
+            if (!after.isDirectory()) {
+                leftOut.push({ path: name, reason: 'not a regular file' });
+                continue;
+            }
+        }
+        // Untracked files exist only on the runner, so there is nothing to delete
+        if (content === null && !tracked.has(name))
+            continue;
+        if (name.split('/').some(isBlockedName)) {
+            leftOut.push({ path: name, reason: 'may hold credentials' });
+        }
+        else if (isProtectedPath(name)) {
+            leftOut.push({ path: name, reason: 'workflow files can\'t be changed' });
+        }
+        else {
+            totalBytes += content?.length ?? 0;
+            changes.push({ path: name, content, executable: !!after && isExecutable(after) });
+            if (changes.length > MAX_FILES || totalBytes > MAX_TOTAL_BYTES) {
+                throw new Error(`Too many changes to publish: the limit is ${MAX_FILES} files and ${MAX_TOTAL_BYTES} bytes. ` +
+                    'Check that build output is in .gitignore.');
+            }
+        }
+    }
+    return leaveOutFiltered(root, dir, { changes, leftOut });
+}
+/** Git LFS and similar filters store something other than the file's content. */
+async function leaveOutFiltered(root, dir, set) {
+    if (!set.changes.length)
+        return set;
+    const names = set.changes.map((change) => change.path);
+    const fields = (await git(root, dir, ['check-attr', '-z', 'filter', '--', ...names])).split('\0');
+    const filtered = new Set();
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+        if (!['unspecified', 'unset'].includes(fields[i + 2]))
+            filtered.add(fields[i]);
+    }
+    return {
+        changes: set.changes.filter((c) => !filtered.has(c.path) || c.content === null),
+        leftOut: [
+            ...set.leftOut,
+            ...set.changes
+                .filter((c) => filtered.has(c.path) && c.content !== null)
+                .map((c) => ({ path: c.path, reason: 'uses a git filter, such as Git LFS' })),
+        ],
+    };
+}
+
 ;// CONCATENATED MODULE: ./src/policy.ts
 /**
  * Events only someone with write access can cause. Anything not listed here
@@ -39418,11 +39655,95 @@ function assertEventAllowed(eventName) {
             'base-repo secrets with attacker-controlled PR content. Use pull_request instead.');
     }
 }
+/** There is no opt-out: strangers must not be able to choose code changes. */
+function assertLocalWriteAllowed(eventName) {
+    if (isTrustedEvent(eventName))
+        return;
+    throw new Error(`The local-write tools are not available on "${eventName}" events because their content can be ` +
+        `attacker-controlled. Use one of: ${[...TRUSTED_EVENTS].join(', ')}.`);
+}
 function assertShellAllowed(eventName, allowOnUntrusted) {
     if (isTrustedEvent(eventName) || allowOnUntrusted)
         return;
     throw new Error(`The shell tool is disabled on "${eventName}" events because their content can be ` +
         'attacker-controlled. Set allow-shell-on-untrusted-events: true to override if you understand the risk.');
+}
+
+;// CONCATENATED MODULE: ./src/output.ts
+
+
+const COMMENT_MARKER = '<!-- ai-code-action -->';
+/** The account this token posts as, e.g. "github-actions[bot]". */
+async function getOwnLogin(octokit) {
+    try {
+        const { viewer } = await octokit.graphql('{ viewer { login } }');
+        return viewer.login;
+    }
+    catch {
+        return 'github-actions[bot]';
+    }
+}
+/** Anyone can post a comment containing the marker, so check the author too. */
+function isOwnMarkerComment(comment, ownLogin) {
+    return (comment.user?.login === ownLogin &&
+        comment.body?.startsWith(COMMENT_MARKER) === true);
+}
+/** Show images as links: loading one could send data to an outside server. */
+function neutralizeImages(markdown) {
+    return markdown.replace(/!\[/g, '\\![').replace(/<(?=\/?(img|picture|source|video|audio)\b)/gi, '&lt;');
+}
+async function findMarkerComment(octokit, owner, repo, issueNumber, ownLogin) {
+    let page = 1;
+    while (true) {
+        const { data: comments } = await octokit.rest.issues.listComments({
+            owner,
+            repo,
+            issue_number: issueNumber,
+            per_page: 100,
+            page,
+        });
+        const existing = comments.find((c) => isOwnMarkerComment(c, ownLogin));
+        if (existing)
+            return existing.id;
+        if (comments.length < 100)
+            return null;
+        page++;
+    }
+}
+async function writeOutput(options) {
+    setOutput('text', options.text);
+    if (options.json) {
+        setOutput('json', options.json);
+    }
+    if (!options.comment)
+        return;
+    const pr = github_context.payload.pull_request;
+    if (!pr) {
+        info('Not a PR event — skipping comment');
+        return;
+    }
+    const octokit = getOctokit(options.githubToken);
+    const { owner, repo } = github_context.repo;
+    const body = `${COMMENT_MARKER}\n${neutralizeImages(options.text)}`;
+    const existingId = await findMarkerComment(octokit, owner, repo, pr.number, await getOwnLogin(octokit));
+    if (existingId) {
+        await octokit.rest.issues.updateComment({
+            owner,
+            repo,
+            comment_id: existingId,
+            body,
+        });
+        info(`Updated comment on PR #${pr.number}`);
+    }
+    else {
+        await octokit.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: pr.number,
+            body,
+        });
+        info(`Posted comment on PR #${pr.number}`);
+    }
 }
 
 ;// CONCATENATED MODULE: ./src/redact.ts
@@ -39443,6 +39764,123 @@ function redactSecrets(text, secrets) {
         out = out.split(needle).join('[REDACTED]');
     }
     return out;
+}
+
+;// CONCATENATED MODULE: ./src/publish.ts
+
+
+
+
+const MAX_BODY_CHARS = 50_000;
+const MAX_LISTED_LEFT_OUT = 50;
+function buildBody({ set, text, finished, secrets }, runUrl) {
+    const summary = neutralizeImages(redactSecrets(text, secrets)).slice(0, MAX_BODY_CHARS);
+    const lines = [`> [!NOTE]`, `> An AI model made these changes in [this workflow run](${runUrl}). Review them before merging.`];
+    if (!finished) {
+        lines.push('', '> [!WARNING]', '> The model reached a limit before it finished, so the changes may be incomplete.');
+    }
+    lines.push('', summary || 'The model gave no summary.');
+    if (set.leftOut.length) {
+        lines.push('', '## Changes left out', '');
+        // Code spans keep file names from adding links or mentions
+        for (const { path, reason } of set.leftOut.slice(0, MAX_LISTED_LEFT_OUT)) {
+            lines.push(`- \`${path.replace(/[`\r\n]/g, '?')}\`: ${reason}`);
+        }
+        const more = set.leftOut.length - MAX_LISTED_LEFT_OUT;
+        if (more > 0)
+            lines.push(`- ... and ${more} more`);
+    }
+    return lines.join('\n');
+}
+/** The branch the pull request should merge into. */
+async function getBaseBranch(octokit) {
+    const branch = github_context.ref?.match(/^refs\/heads\/(.+)$/)?.[1];
+    if (branch)
+        return branch;
+    const { data } = await octokit.rest.repos.get(github_context.repo);
+    return data.default_branch;
+}
+/**
+ * Propose the changes in a new pull request. Everything goes through GitHub's
+ * API: no git command runs, so hooks and git config can't come into it.
+ */
+async function publishChanges(options) {
+    const { set, commit, title, githubToken, secrets } = options;
+    const octokit = getOctokit(githubToken);
+    const { repo, serverUrl, runId } = github_context;
+    const repoUrl = `${serverUrl}/${repo.owner}/${repo.repo}`;
+    const runUrl = `${repoUrl}/actions/runs/${runId}`;
+    for (const { path, content } of set.changes) {
+        const text = content?.toString('latin1');
+        if (text && redactSecrets(text, secrets) !== text) {
+            throw new Error(`Not publishing: "${path}" contains one of the action's secrets`);
+        }
+    }
+    const base = await getBaseBranch(octokit);
+    // Otherwise the pull request would also include unrelated commits
+    const { data: comparison } = await octokit.rest.repos.compareCommitsWithBasehead({
+        ...repo,
+        basehead: `${base}...${commit}`,
+        per_page: 1,
+    });
+    if (comparison.status !== 'identical' && comparison.status !== 'behind') {
+        throw new Error(`Not publishing: the checked-out commit is not on the "${base}" branch`);
+    }
+    const { data: parent } = await octokit.rest.git.getCommit({ ...repo, commit_sha: commit });
+    const tree = [];
+    for (const { path, content, executable } of set.changes) {
+        const entry = {
+            path,
+            mode: executable ? '100755' : '100644',
+            type: 'blob',
+        };
+        if (content === null) {
+            tree.push({ ...entry, sha: null });
+            continue;
+        }
+        const text = content.toString('utf-8');
+        if (Buffer.from(text, 'utf-8').equals(content)) {
+            tree.push({ ...entry, content: text });
+        }
+        else {
+            const { data: blob } = await octokit.rest.git.createBlob({
+                ...repo,
+                content: content.toString('base64'),
+                encoding: 'base64',
+            });
+            tree.push({ ...entry, sha: blob.sha });
+        }
+    }
+    const { data: newTree } = await octokit.rest.git.createTree({
+        ...repo,
+        base_tree: parent.tree.sha,
+        tree,
+    });
+    const { data: newCommit } = await octokit.rest.git.createCommit({
+        ...repo,
+        message: `${title}\n\nMade by an AI model in ${runUrl}`,
+        tree: newTree.sha,
+        parents: [commit],
+    });
+    const branch = `ai-code-action/${runId}-${newCommit.sha.slice(0, 8)}`;
+    await octokit.rest.git.createRef({ ...repo, ref: `refs/heads/${branch}`, sha: newCommit.sha });
+    try {
+        const { data: pr } = await octokit.rest.pulls.create({
+            ...repo,
+            title,
+            body: buildBody(options, runUrl),
+            head: branch,
+            base,
+        });
+        return pr.html_url;
+    }
+    catch (err) {
+        // Keep the branch: the work is done and someone can still open the PR
+        error(`The changes are on the "${branch}" branch: ${repoUrl}/compare/${base}...${branch}?expand=1`);
+        throw new Error(`Could not open the pull request: ${err instanceof Error ? err.message : err}. ` +
+            'Check that the job has "pull-requests: write", and that "Allow GitHub Actions to create and ' +
+            'approve pull requests" is on under Settings > Actions > General.');
+    }
 }
 
 ;// CONCATENATED MODULE: ./node_modules/@ai-sdk/provider/dist/index.js
@@ -90711,64 +91149,19 @@ function resolveGithubTools(options) {
     return tools;
 }
 
-;// CONCATENATED MODULE: external "node:fs/promises"
-const promises_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs/promises");
-var promises_default = /*#__PURE__*/__nccwpck_require__.n(promises_namespaceObject);
-;// CONCATENATED MODULE: external "node:path"
-const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
-var external_node_path_default = /*#__PURE__*/__nccwpck_require__.n(external_node_path_namespaceObject);
-;// CONCATENATED MODULE: ./src/tools/workspace.ts
-
-
-const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
-/**
- * Files that hold credentials inside a checkout:
- * - .git: actions/checkout can store the GitHub token in .git/config
- * - gha-creds-*.json: written by google-github-actions/auth
- */
-function isBlockedName(name) {
-    const lower = name.toLowerCase();
-    return lower === '.git' || /^gha-creds-.*\.json$/.test(lower);
-}
-function assertInside(root, target, requested) {
-    const rel = external_node_path_default().relative(root, target);
-    if (rel === '..' || rel.startsWith('..' + (external_node_path_default()).sep) || external_node_path_default().isAbsolute(rel)) {
-        throw new Error(`Path "${requested}" escapes the workspace`);
-    }
-    if (rel.split((external_node_path_default()).sep).some(isBlockedName)) {
-        throw new Error(`Path "${requested}" is blocked`);
-    }
-}
-/**
- * Resolve a model-supplied path to a real path inside the workspace.
- * Checked before and after following symlinks: a repo can contain a link to
- * /proc/self/environ or to its own .git directory.
- */
-async function safePath(requested) {
-    const lexical = external_node_path_default().resolve(workspace, requested);
-    assertInside(external_node_path_default().resolve(workspace), lexical, requested);
-    const [realRoot, realTarget] = await Promise.all([
-        promises_default().realpath(workspace),
-        promises_default().realpath(lexical),
-    ]);
-    assertInside(realRoot, realTarget, requested);
-    return realTarget;
-}
-
-
 ;// CONCATENATED MODULE: ./src/tools/read-file.ts
 
 
 
 
 const MAX_BYTES = 100_000;
-const readFile = tool({
+const createReadFile = (root = workspace) => tool({
     description: 'Read a file in the repository. Files over 100 KB are truncated.',
     inputSchema: object({
         path: schemas_string().describe('Relative path to the file from the repo root'),
     }),
     execute: async ({ path: filePath }) => {
-        const resolved = await safePath(filePath);
+        const resolved = await safePath(filePath, root);
         // Reject FIFOs and devices before opening: opening one can block forever
         if (!(await promises_default().stat(resolved)).isFile()) {
             throw new Error(`"${filePath}" is not a regular file`);
@@ -90818,7 +91211,7 @@ async function listRecursive(root, dir, maxDepth, depth = 0) {
     }
     return results;
 }
-const listDirectory = tool({
+const createListDirectory = (root = workspace) => tool({
     description: 'List files and directories in the repository. Skips .git and node_modules.',
     inputSchema: object({
         path: schemas_string()
@@ -90832,9 +91225,9 @@ const listDirectory = tool({
             .describe('Maximum directory depth to recurse (1-5)'),
     }),
     execute: async ({ path: dirPath, depth }) => {
-        const root = await safePath('.');
-        const resolved = await safePath(dirPath);
-        const files = await listRecursive(root, resolved, depth);
+        const realRoot = await safePath('.', root);
+        const resolved = await safePath(dirPath, root);
+        const files = await listRecursive(realRoot, resolved, depth);
         if (files.length > MAX_ENTRIES) {
             return [
                 ...files.slice(0, MAX_ENTRIES),
@@ -90845,19 +91238,15 @@ const listDirectory = tool({
     },
 });
 
-;// CONCATENATED MODULE: external "node:child_process"
-const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
-// EXTERNAL MODULE: external "node:util"
-var external_node_util_ = __nccwpck_require__(7975);
 ;// CONCATENATED MODULE: ./src/tools/search-files.ts
 
 
 
 
 
-const execFileAsync = (0,external_node_util_.promisify)(external_node_child_process_namespaceObject.execFile);
+const search_files_execFileAsync = (0,external_node_util_.promisify)(external_node_child_process_namespaceObject.execFile);
 const MAX_LINE_LENGTH = 500;
-const searchFiles = tool({
+const createSearchFiles = (root = workspace) => tool({
     description: 'Search for a pattern across files in the repository using grep. Returns matching lines with file paths and line numbers.',
     inputSchema: object({
         pattern: schemas_string().describe('Search pattern (basic regex)'),
@@ -90888,8 +91277,8 @@ const searchFiles = tool({
         args.push('--exclude=.git', '--exclude=gha-creds-*.json');
         args.push('--', pattern, '.');
         try {
-            const { stdout } = await execFileAsync('grep', args, {
-                cwd: workspace,
+            const { stdout } = await search_files_execFileAsync('grep', args, {
+                cwd: root,
                 maxBuffer: 1024 * 1024,
                 timeout: 30_000,
             });
@@ -90908,14 +91297,96 @@ const searchFiles = tool({
     },
 });
 
+;// CONCATENATED MODULE: external "node:fs"
+const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
+;// CONCATENATED MODULE: ./src/tools/write-tools.ts
+
+
+
+
+
+
+const write_tools_MAX_BYTES = 1_000_000;
+/** O_NOFOLLOW: fail instead of writing through a link. */
+async function save(target, content) {
+    const { O_WRONLY, O_CREAT, O_TRUNC, O_NOFOLLOW } = external_node_fs_namespaceObject.constants;
+    const handle = await promises_default().open(target, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644);
+    try {
+        await handle.writeFile(content, 'utf-8');
+    }
+    finally {
+        await handle.close();
+    }
+}
+function assertSize(content) {
+    if (Buffer.byteLength(content) > write_tools_MAX_BYTES) {
+        throw new Error(`Files are limited to ${write_tools_MAX_BYTES} bytes`);
+    }
+}
+/** Tools that change files in the working copy at `root`, never the checkout. */
+function createWriteTools(root) {
+    const filePath = schemas_string().describe('Relative path to the file from the repo root');
+    return {
+        write_file: tool({
+            description: 'Create a file, or replace all of its content. Prefer edit_file for small changes to an existing file. ' +
+                'All file changes are proposed in a pull request when you finish.',
+            inputSchema: object({
+                path: filePath,
+                content: schemas_string().describe('The full content of the file'),
+            }),
+            execute: async ({ path: requested, content }) => {
+                assertSize(content);
+                const target = await safeWritePath(requested, root);
+                await promises_default().mkdir(external_node_path_default().dirname(target), { recursive: true });
+                await save(target, content);
+                return `Wrote ${requested}`;
+            },
+        }),
+        edit_file: tool({
+            description: 'Replace one piece of text in an existing file. oldText must match exactly, and appear only once in the file.',
+            inputSchema: object({
+                path: filePath,
+                oldText: schemas_string().min(1).describe('The exact text to replace'),
+                newText: schemas_string().describe('The text to put in its place'),
+            }),
+            execute: async ({ path: requested, oldText, newText }) => {
+                const target = await safeWritePath(requested, root);
+                const stat = await promises_default().lstat(target);
+                if (stat.size > write_tools_MAX_BYTES)
+                    throw new Error(`"${requested}" is too large to edit`);
+                // "fatal" rejects binary files instead of corrupting them
+                const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+                    .decode(await promises_default().readFile(target));
+                const at = text.indexOf(oldText);
+                if (at === -1)
+                    throw new Error(`oldText was not found in "${requested}"`);
+                if (text.indexOf(oldText, at + 1) !== -1) {
+                    throw new Error(`oldText appears more than once in "${requested}": include more of the surrounding text`);
+                }
+                const updated = text.slice(0, at) + newText + text.slice(at + oldText.length);
+                assertSize(updated);
+                await save(target, updated);
+                return `Edited ${requested}`;
+            },
+        }),
+        delete_file: tool({
+            description: 'Delete a file from the repository.',
+            inputSchema: object({ path: filePath }),
+            execute: async ({ path: requested }) => {
+                await promises_default().unlink(await safeWritePath(requested, root));
+                return `Deleted ${requested}`;
+            },
+        }),
+    };
+}
+
 ;// CONCATENATED MODULE: ./src/tools/run-command.ts
 
 
 function createRunCommand(sandbox) {
     return tool({
         description: 'Run a bash command, such as tests or linters, in an isolated container with a copy of the repository. ' +
-            'There is no network and no .git directory. File changes are visible to later commands but not to other tools, ' +
-            'and are discarded at the end. Commands time out after 60 seconds.',
+            'There is no network and no .git directory. File changes are visible to later commands and to the other file tools. Commands time out after 60 seconds.',
         inputSchema: object({
             command: schemas_string().describe('The bash command to run'),
         }),
@@ -90930,6 +91401,7 @@ function createRunCommand(sandbox) {
 
 
 
+
 const VALID_PRESETS = new Set([
     'code-review',
     'issue-triage',
@@ -90937,13 +91409,18 @@ const VALID_PRESETS = new Set([
     'ci-ops',
     'maintainer',
 ]);
-const LOCAL_FILE_TOOLS = {
-    read_file: readFile,
-    list_directory: listDirectory,
-    search_files: searchFiles,
-};
-const VALID_FLAGS = new Set(['local-files', 'shell']);
-function resolveTools(preset, toolFlags, github, sandbox) {
+const VALID_FLAGS = new Set(['local-files', 'local-write', 'shell']);
+/** Make tools that share a working copy wait for each other. */
+function takeTurns(tools, copy) {
+    return Object.fromEntries(Object.entries(tools).map(([name, original]) => [
+        name,
+        {
+            ...original,
+            execute: (args, context) => copy.exclusive(async () => original.execute(args, context)),
+        },
+    ]));
+}
+function resolveTools(preset, toolFlags, github, copy, sandbox) {
     if (!VALID_PRESETS.has(preset)) {
         throw new Error(`Invalid preset "${preset}". Valid presets: ${[...VALID_PRESETS].join(', ')}`);
     }
@@ -90952,24 +91429,30 @@ function resolveTools(preset, toolFlags, github, sandbox) {
             warning(`Unknown tool flag: "${flag}"`);
         }
     }
-    let tools = resolveGithubTools({ ...github, preset: preset });
-    if (toolFlags.includes('local-files')) {
-        tools = { ...tools, ...LOCAL_FILE_TOOLS };
+    const canWrite = toolFlags.includes('local-write');
+    let local = {};
+    // Writing is little use without reading, so local-write includes both
+    if (canWrite || toolFlags.includes('local-files')) {
+        local = {
+            read_file: createReadFile(copy?.dir),
+            list_directory: createListDirectory(copy?.dir),
+            search_files: createSearchFiles(copy?.dir),
+        };
     }
-    if (sandbox) {
-        tools = { ...tools, run_command: createRunCommand(sandbox) };
+    if (canWrite) {
+        if (!copy)
+            throw new Error('local-write needs a working copy');
+        Object.assign(local, createWriteTools(copy.dir));
     }
-    return tools;
+    if (sandbox)
+        local.run_command = createRunCommand(sandbox);
+    return {
+        ...resolveGithubTools({ ...github, preset: preset }),
+        ...(copy ? takeTurns(local, copy) : local),
+    };
 }
 
-;// CONCATENATED MODULE: external "node:os"
-const external_node_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:os");
-var external_node_os_default = /*#__PURE__*/__nccwpck_require__.n(external_node_os_namespaceObject);
 ;// CONCATENATED MODULE: ./src/sandbox.ts
-
-
-
-
 
 
 
@@ -91019,36 +91502,12 @@ function dockerRunArgs(options) {
         image, '-c', command,
     ];
 }
-/** Copy the repo without credentials. Links stay links, so none are followed. */
-async function copyWorkspace() {
-    const parent = await promises_default().realpath(process.env.RUNNER_TEMP || external_node_os_default().tmpdir());
-    const root = await promises_default().realpath(workspace);
-    const dir = await promises_default().mkdtemp(external_node_path_default().join(parent, 'ai-code-action-'));
-    try {
-        await promises_default().cp(root, dir, {
-            recursive: true,
-            verbatimSymlinks: true,
-            filter: async (source) => {
-                if (source === root)
-                    return true;
-                if (isBlockedName(external_node_path_default().basename(source)))
-                    return false;
-                const stat = await promises_default().lstat(source);
-                return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
-            },
-        });
-        return dir;
-    }
-    catch (err) {
-        await promises_default().rm(dir, { recursive: true, force: true });
-        throw err;
-    }
-}
 /**
  * Prepare a sandbox for model-written commands. Every failure here throws:
  * there is no fallback that runs commands directly on the runner.
+ * The caller closes the working copy, after closing the sandbox.
  */
-async function createSandbox(image, timeoutMs = COMMAND_TIMEOUT_MS) {
+async function createSandbox(copy, image, timeoutMs = COMMAND_TIMEOUT_MS) {
     assertValidImage(image);
     const uid = process.getuid?.();
     const gid = process.getgid?.();
@@ -91072,18 +91531,24 @@ async function createSandbox(image, timeoutMs = COMMAND_TIMEOUT_MS) {
     catch {
         await docker(['pull', '--quiet', image], PULL_TIMEOUT_MS);
     }
-    const dir = await copyWorkspace();
     const running = new Set();
     // Killing the docker CLI leaves its container running, so remove it by name
     const remove = async (name) => {
-        await docker(['rm', '--force', name], 30_000).catch(() => { });
+        try {
+            await docker(['rm', '--force', name], 30_000);
+        }
+        catch (err) {
+            if (!/no such container|already in progress/i.test(err.stderr ?? '')) {
+                copy.markUnsafe('A command could not be stopped, so its files can no longer be trusted');
+            }
+        }
         running.delete(name);
     };
     const sandbox = {
         async run(command) {
             const name = `ai-code-action-${(0,external_node_crypto_.randomUUID)()}`;
             running.add(name);
-            const args = dockerRunArgs({ name, image, dir, uid, gid, command });
+            const args = dockerRunArgs({ name, image, dir: copy.dir, uid, gid, command });
             try {
                 const { stdout, stderr } = await docker(args, timeoutMs);
                 return formatResult('0', stdout, stderr);
@@ -91102,7 +91567,6 @@ async function createSandbox(image, timeoutMs = COMMAND_TIMEOUT_MS) {
         },
         async close() {
             await Promise.all([...running].map(remove));
-            await promises_default().rm(dir, { recursive: true, force: true });
         },
     };
     // Catch a missing bash, or a folder Docker can't see, before the model starts
@@ -108161,6 +108625,7 @@ async function runAgentLoop(options) {
             steps: result.steps.length,
             toolCalls: result.steps.flatMap((s) => s.toolCalls),
             usage: result.usage,
+            finished: result.finishReason === 'stop',
         };
     }
     const result = await generateText({
@@ -108175,87 +108640,68 @@ async function runAgentLoop(options) {
         steps: result.steps.length,
         toolCalls: result.steps.flatMap((s) => s.toolCalls),
         usage: result.usage,
+        finished: result.finishReason === 'stop',
     };
 }
 
-;// CONCATENATED MODULE: ./src/output.ts
+;// CONCATENATED MODULE: external "node:os"
+const external_node_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:os");
+var external_node_os_default = /*#__PURE__*/__nccwpck_require__.n(external_node_os_namespaceObject);
+;// CONCATENATED MODULE: ./src/work-copy.ts
 
 
-const COMMENT_MARKER = '<!-- ai-code-action -->';
-/** The account this token posts as, e.g. "github-actions[bot]". */
-async function getOwnLogin(octokit) {
+
+
+/** Copy the repo without credentials. Links stay links, so none are followed. */
+async function createWorkCopy() {
+    const parent = await promises_default().realpath(process.env.RUNNER_TEMP || external_node_os_default().tmpdir());
+    const root = await promises_default().realpath(workspace);
+    const dir = await promises_default().mkdtemp(external_node_path_default().join(parent, 'ai-code-action-'));
     try {
-        const { viewer } = await octokit.graphql('{ viewer { login } }');
-        return viewer.login;
-    }
-    catch {
-        return 'github-actions[bot]';
-    }
-}
-/** Anyone can post a comment containing the marker, so check the author too. */
-function isOwnMarkerComment(comment, ownLogin) {
-    return (comment.user?.login === ownLogin &&
-        comment.body?.startsWith(COMMENT_MARKER) === true);
-}
-/** Show images as links: loading one could send data to an outside server. */
-function neutralizeImages(markdown) {
-    return markdown.replace(/!\[/g, '\\![').replace(/<(?=\/?(img|picture|source|video|audio)\b)/gi, '&lt;');
-}
-async function findMarkerComment(octokit, owner, repo, issueNumber, ownLogin) {
-    let page = 1;
-    while (true) {
-        const { data: comments } = await octokit.rest.issues.listComments({
-            owner,
-            repo,
-            issue_number: issueNumber,
-            per_page: 100,
-            page,
+        await promises_default().cp(root, dir, {
+            recursive: true,
+            verbatimSymlinks: true,
+            filter: async (source) => {
+                if (source === root)
+                    return true;
+                if (isBlockedName(external_node_path_default().basename(source)))
+                    return false;
+                const stat = await promises_default().lstat(source);
+                return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
+            },
         });
-        const existing = comments.find((c) => isOwnMarkerComment(c, ownLogin));
-        if (existing)
-            return existing.id;
-        if (comments.length < 100)
-            return null;
-        page++;
     }
-}
-async function writeOutput(options) {
-    setOutput('text', options.text);
-    if (options.json) {
-        setOutput('json', options.json);
+    catch (err) {
+        await promises_default().rm(dir, { recursive: true, force: true });
+        throw err;
     }
-    if (!options.comment)
-        return;
-    const pr = github_context.payload.pull_request;
-    if (!pr) {
-        info('Not a PR event — skipping comment');
-        return;
-    }
-    const octokit = getOctokit(options.githubToken);
-    const { owner, repo } = github_context.repo;
-    const body = `${COMMENT_MARKER}\n${neutralizeImages(options.text)}`;
-    const existingId = await findMarkerComment(octokit, owner, repo, pr.number, await getOwnLogin(octokit));
-    if (existingId) {
-        await octokit.rest.issues.updateComment({
-            owner,
-            repo,
-            comment_id: existingId,
-            body,
-        });
-        info(`Updated comment on PR #${pr.number}`);
-    }
-    else {
-        await octokit.rest.issues.createComment({
-            owner,
-            repo,
-            issue_number: pr.number,
-            body,
-        });
-        info(`Posted comment on PR #${pr.number}`);
-    }
+    let last = Promise.resolve();
+    let unsafe;
+    return {
+        dir,
+        exclusive(task) {
+            const next = last.then(() => {
+                if (unsafe)
+                    throw new Error(unsafe);
+                return task();
+            });
+            last = next.catch(() => { });
+            return next;
+        },
+        markUnsafe(reason) {
+            unsafe = reason;
+        },
+        async close() {
+            await promises_default().rm(dir, { recursive: true, force: true });
+        },
+    };
 }
 
 ;// CONCATENATED MODULE: ./src/main.ts
+
+
+
+
 
 
 
@@ -108283,13 +108729,13 @@ function getPositiveInt(name, fallback) {
     return value;
 }
 function warnCleanup(err) {
-    warning(`Could not clean up the shell sandbox: ${err}`);
+    warning(`Could not clean up the working copy: ${err}`);
 }
 /** GitHub sends these signals when a workflow run is cancelled. */
-function cleanUpOnCancel(sandbox) {
+function cleanUpOnCancel(cleanUp) {
     for (const signal of ['SIGINT', 'SIGTERM']) {
         process.once(signal, () => {
-            sandbox.close().catch(warnCleanup).finally(() => process.exit(1));
+            cleanUp().finally(() => process.exit(1));
         });
     }
 }
@@ -108323,9 +108769,16 @@ async function run() {
     if (!githubToken && (comment || isPREvent)) {
         throw new Error('github-token is required when comment is enabled or running on a pull_request event');
     }
-    if (toolFlags.includes('shell')) {
+    const useShell = toolFlags.includes('shell');
+    if (useShell)
         assertShellAllowed(eventName, allowShellOnUntrusted);
+    const useWrite = toolFlags.includes('local-write');
+    if (useWrite) {
+        assertLocalWriteAllowed(eventName);
+        if (!githubToken)
+            throw new Error('github-token is required for local-write');
     }
+    const prTitle = getInput('pr-title') || 'Changes from AI Code Action';
     info(`Provider: ${provider}`);
     info(`Model: ${modelId || '(default)'}`);
     info(`Preset: ${preset}`);
@@ -108335,38 +108788,69 @@ async function run() {
     if (schema)
         info('Structured output: enabled');
     const model = resolveModel(provider, modelId, apiKey, baseUrl);
+    const commit = useWrite ? await currentCommit(workspace) : '';
+    // The model never works on the checkout itself when it can change files
+    const copy = useShell || useWrite ? await createWorkCopy() : undefined;
     let sandbox;
-    if (toolFlags.includes('shell')) {
-        const image = getInput('shell-image') || 'node:24';
-        info(`Shell sandbox: ${image}`);
-        sandbox = await createSandbox(image);
-        cleanUpOnCancel(sandbox);
+    const cleanUp = async () => {
+        await sandbox?.close().catch(warnCleanup);
+        await copy?.close().catch(warnCleanup);
+    };
+    try {
+        if (copy)
+            cleanUpOnCancel(cleanUp);
+        if (copy && useShell) {
+            const image = getInput('shell-image') || 'node:24';
+            info(`Shell sandbox: ${image}`);
+            sandbox = await createSandbox(copy, image);
+        }
+        const tools = resolveTools(preset, toolFlags, {
+            ...github_context.repo,
+            token: githubToken,
+            allowWrites: allowGithubWrites,
+            trustedEvent: isTrustedEvent(eventName),
+        }, copy, sandbox);
+        const result = await runAgentLoop({
+            model,
+            tools,
+            system,
+            prompt,
+            maxSteps,
+            maxTotalTokens,
+            schema,
+            githubToken,
+        });
+        info(`Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`);
+        info(formatUsage(result.usage));
+        if (!result.finished)
+            warning('The model stopped before it finished');
+        const secrets = [apiKey, githubToken];
+        await writeOutput({
+            text: redactSecrets(result.text, secrets),
+            json: result.json && redactSecrets(result.json, secrets),
+            comment,
+            githubToken,
+        });
+        if (copy && useWrite) {
+            const set = await copy.exclusive(() => collectChanges(workspace, copy.dir));
+            for (const { path, reason } of set.leftOut) {
+                warning(`Left out ${JSON.stringify(path)}: ${reason}`);
+            }
+            if (!set.changes.length) {
+                info('No changes to propose');
+            }
+            else {
+                const url = await publishChanges({
+                    set, commit, title: prTitle, text: result.text, finished: result.finished, githubToken, secrets,
+                });
+                setOutput('pull-request-url', url);
+                info(`Opened a pull request with ${set.changes.length} changed files: ${url}`);
+            }
+        }
     }
-    const tools = resolveTools(preset, toolFlags, {
-        ...github_context.repo,
-        token: githubToken,
-        allowWrites: allowGithubWrites,
-        trustedEvent: isTrustedEvent(eventName),
-    }, sandbox);
-    const result = await runAgentLoop({
-        model,
-        tools,
-        system,
-        prompt,
-        maxSteps,
-        maxTotalTokens,
-        schema,
-        githubToken,
-    }).finally(() => sandbox?.close().catch(warnCleanup));
-    info(`Completed in ${result.steps} steps with ${result.toolCalls.length} tool calls`);
-    info(formatUsage(result.usage));
-    const secrets = [apiKey, githubToken];
-    await writeOutput({
-        text: redactSecrets(result.text, secrets),
-        json: result.json && redactSecrets(result.json, secrets),
-        comment,
-        githubToken,
-    });
+    finally {
+        await cleanUp();
+    }
 }
 run().catch((error) => {
     setFailed(error instanceof Error ? error.message : String(error));

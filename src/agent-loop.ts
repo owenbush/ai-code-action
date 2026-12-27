@@ -28,6 +28,8 @@ export interface AgentLoopResult {
   steps: number
   toolCalls: any[]
   usage: LanguageModelUsage
+  /** False if a limit stopped the model before it was done. */
+  finished: boolean
 }
 
 async function fetchPRContext(githubToken: string): Promise<string | null> {
@@ -155,6 +157,7 @@ export async function runAgentLoop(
       steps: result.steps.length,
       toolCalls: result.steps.flatMap((s) => s.toolCalls),
       usage: result.usage,
+      finished: result.finishReason === 'stop',
     }
   }
 
@@ -171,5 +174,6 @@ export async function runAgentLoop(
     steps: result.steps.length,
     toolCalls: result.steps.flatMap((s) => s.toolCalls),
     usage: result.usage,
+    finished: result.finishReason === 'stop',
   }
 }
